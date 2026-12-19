@@ -2625,7 +2625,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         route = urllib.parse.urlparse(self.path).path
         self.doc_key = query.get("doc", [next(iter(AVAILABLE_PDFS), "")])[0]
-        if route in ("/", "/index.html", "/api/import"):
+        if route in ("/", "/index.html", "/api/import", "/api/software"):
             return True
         if self.doc_key not in AVAILABLE_PDFS:
             self.send_error(HTTPStatus.NOT_FOUND)
