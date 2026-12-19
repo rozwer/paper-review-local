@@ -185,7 +185,16 @@
     "ambiguous": "引用を一意に特定できません",
     "tooLarge": "ファイルの合計を150 MB未満にしてください。",
     "missing": "原稿が見つかりません",
-    "invalidReview": "レビューの形式が違います"
+    "invalidReview": "レビューの形式が違います",
+    "changeDeadline": "今からの共有時間",
+    "confirmStop": "共有を終了しますか？ このリンクは無効になります。",
+    "mark": "指摘",
+    "list": "一覧",
+    "cancelMark": "取消",
+    "columnFit": "段幅",
+    "fullFit": "全幅",
+    "markHint": "タップでピン、ドラッグで範囲を指定",
+    "pageNumber": "ページ番号"
   },
   "en": {
     "language": "Language",
@@ -373,7 +382,16 @@
     "ambiguous": "Choose an exact quote that occurs only once on that page.",
     "tooLarge": "Keep the total upload under 150 MB.",
     "missing": "Manuscript not found.",
-    "invalidReview": "Invalid review format."
+    "invalidReview": "Invalid review format.",
+    "changeDeadline": "Set time remaining",
+    "confirmStop": "End sharing and deactivate this link?",
+    "mark": "Mark",
+    "list": "List",
+    "cancelMark": "Cancel",
+    "columnFit": "Column",
+    "fullFit": "Fit",
+    "markHint": "Choose Mark, then tap to pin or drag to select an area.",
+    "pageNumber": "Page number"
   },
   "zh-Hans": {
     "language": "语言",
@@ -561,7 +579,16 @@
     "ambiguous": "请选择在该页中只出现一次的原文引文。",
     "tooLarge": "文件总大小应小于 150 MB。",
     "missing": "找不到稿件。",
-    "invalidReview": "审阅格式无效。"
+    "invalidReview": "审阅格式无效。",
+    "changeDeadline": "从现在起的分享时长",
+    "confirmStop": "结束分享并停用此链接？",
+    "mark": "批注",
+    "list": "列表",
+    "cancelMark": "取消",
+    "columnFit": "栏宽",
+    "fullFit": "全宽",
+    "markHint": "选择「批注」，轻点标记位置或拖动框选范围。",
+    "pageNumber": "页码"
   },
   "zh-Hant": {
     "language": "語言",
@@ -749,6 +776,15 @@
     "ambiguous": "請選擇在該頁中只出現一次的原文引文。",
     "tooLarge": "檔案總大小應小於 150 MB。",
     "missing": "找不到稿件。",
-    "invalidReview": "審閱格式無效。"
+    "invalidReview": "審閱格式無效。",
+    "changeDeadline": "從現在起的分享時間",
+    "confirmStop": "結束分享並停用此連結？",
+    "mark": "註解",
+    "list": "列表",
+    "cancelMark": "取消",
+    "columnFit": "欄寬",
+    "fullFit": "全寬",
+    "markHint": "選擇「註解」，點一下標記位置或拖曳框選範圍。",
+    "pageNumber": "頁碼"
   }
 }

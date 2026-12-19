@@ -151,6 +151,12 @@ class LiveReview:
         return {"doc": self.doc, "guest": self.guest, "url": self.url, "qr": self.qr,
                 "expires": int(self.expires * 1000)}
 
+    def set_duration(self, minutes):
+        if minutes not in (30, 60, 180) or not self.active():
+            raise ValueError("共有時間を選択してください。")
+        self.expires = time.time() + minutes * 60
+        return self.details()
+
     def _watch(self):
         while self.active():
             if self.closed.wait(min(1, max(0, self.expires - time.time()))):
@@ -188,8 +194,19 @@ class Controller:
             self.live = LiveReview(handler, doc, guest, minutes)
             return self.live.details()
 
-    def stop(self):
+    def set_duration(self, minutes, expected=None):
         with self.lock:
+            if not self.live or (expected and self.live is not expected):
+                raise ValueError("共有を終了しました")
+            return self.live.set_duration(minutes)
+
+    def stop(self, expected=None):
+        with self.lock:
+            if expected:
+                # Revoke access now. Let the watcher close Serve after the response.
+                if self.live is expected:
+                    expected.expires = 0
+                return
             if self.live:
                 self.live.close()
                 self.live = None

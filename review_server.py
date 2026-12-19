@@ -1158,7 +1158,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .ann-rect.active { border: 2px solid var(--blue); background: var(--amber-fill-active); box-shadow: 0 0 0 3px rgba(0, 97, 255, 0.16); z-index: 6; opacity: 1; }
   .ann-pin {
     position: absolute; width: 24px; height: 24px; border-radius: 50% 50% 50% 2px;
-    transform: translate(-50%, -100%) rotate(-45deg); background: var(--amber); color: #fff;
+    transform-origin: bottom left; transform: translateY(-100%) rotate(-45deg); background: var(--amber); color: #fff;
     border: 2px solid #fff; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
     display: flex; align-items: center; justify-content: center;
     pointer-events: auto; cursor: pointer; z-index: 5; transition: transform 0.12s, background 0.12s;
@@ -1169,7 +1169,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .ann-pin.deleted { background: var(--danger); opacity: 0.85; }
   .ann-pin.stale { background: var(--stale); opacity: 0.65; }
   .ann-pin.resolved { background: var(--green); opacity: 0.72; }
-  .ann-pin.active { background: var(--blue); transform: translate(-50%, -100%) rotate(-45deg) scale(1.16); z-index: 8; opacity: 1; }
+  .ann-pin.active { background: var(--blue); z-index: 8; opacity: 1; }
   .ann-rect.text-mark, .draft-rect.text-mark {
     border: none; border-radius: 1px; box-shadow: none;
     background: rgba(255, 195, 30, 0.31);
@@ -1178,15 +1178,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .ann-rect.text-mark.resolved { background: rgba(5, 150, 105, 0.18); }
   .ann-rect.text-mark.active, .draft-rect.text-mark { background: rgba(0, 97, 255, 0.22); }
   .ann-rect-badge {
-    position: absolute; top: -11px; left: -11px; width: 21px; height: 21px; border-radius: 50%;
+    position: absolute; width: 21px; height: 21px; border-radius: 50%;
+    pointer-events: auto; cursor: pointer; z-index: 5; transform: translate(-50%, -50%);
     background: var(--amber); color: #fff; border: 1.5px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,0.22);
     font-size: 10.5px; font-weight: 700; display: flex; align-items: center; justify-content: center; font-variant-numeric: tabular-nums;
   }
-  .ann-rect.moved .ann-rect-badge { background: #0284C7; }
-  .ann-rect.rewritten .ann-rect-badge { background: #6366F1; }
-  .ann-rect.stale .ann-rect-badge { background: var(--stale); }
-  .ann-rect.resolved .ann-rect-badge { background: var(--green); }
-  .ann-rect.active .ann-rect-badge { background: var(--blue); }
+  .ann-rect-badge.moved { background: #0284C7; }
+  .ann-rect-badge.rewritten { background: #6366F1; }
+  .ann-rect-badge.stale { background: var(--stale); }
+  .ann-rect-badge.resolved { background: var(--green); }
+  .ann-rect-badge.active { background: var(--blue); z-index: 8; }
+  .ann-rect-badge.text-mark { left: 8px; transform: translateY(-50%); }
 
   .composer-pop {
     position: absolute; width: 310px; background: var(--surface); border: 1px solid var(--border);
@@ -1300,7 +1302,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .topbar-center, .topbar-right { gap: 4px; }
     .topbar .btn { padding: 4px 6px; font-size: 12px; }
     .pdf-pane { padding: 30px 10px 70px; }
-    .composer-pop { width: min(320px, 95%) !important; left: 2.5% !important; right: auto !important; }
     #zoomFit { display: none; }
   }
   [hidden] { display: none !important; }
@@ -1343,8 +1344,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .topbar .btn-icon { width: 24px; }
     .zoom-label { min-width: 33px; font-size: 11px; }
     .page-pill { padding: 0; }
-    #copyMd { font-size: 0; gap: 0; }
-    #copyMd::after { content:"{{copy}}"; font-size: 11.5px; }
   }
   .sidebar-footer { display:flex; gap:6px; align-items:center; padding:8px 12px; border-top:1px solid var(--border); }
   .sidebar-footer a { color:var(--muted); font-size:11px; margin-left:auto; }
@@ -1353,14 +1352,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
   #netQR { width:180px; display:block; margin:8px auto; }
   #netStatus { font-size:13px; overflow-wrap:anywhere; }
   #aiDialog summary { margin:16px 0 8px; cursor:pointer; }
-  body[data-live] :is(#aiBtn,#networkBtn,#openFile,#sourceBtn), body[data-live="guest"] :is(.card-actions,#sharePdf,#resolveAllBtn,#resolveStaleBtn,[data-act="edit-reply"]) { display:none !important; }
+  body[data-live] :is(#aiBtn,#openFile,#sourceBtn), body[data-live="guest"] :is(#networkBtn,.card-actions,#sharePdf,#resolveAllBtn,#resolveStaleBtn,[data-act="edit-reply"]) { display:none !important; }
   body[data-live] #docSelect { pointer-events:none; }
   @media (max-width:520px){ .sidebar-footer { padding:4px 8px; } }
   .praise { display:inline-flex; align-items:center; gap:4px; color:var(--muted); cursor:pointer; font-size:12px; white-space:nowrap; }
   .praise input { width:14px; height:14px; accent-color:#087661; margin:0; }
   .praise:has(:checked), .status-tag.positive { color:#087661; font-weight:600; }
   .status-tag.positive { background:#d9f6ef; }
-  .card.positive .num-dot, .ann-pin.positive:not(.active), .ann-rect.positive:not(.active) .ann-rect-badge { background:#087661; }
+  .card.positive .num-dot, .ann-pin.positive:not(.active), .ann-rect-badge.positive:not(.active) { background:#087661; }
   .ann-rect.positive:not(.active) { background:rgba(15,174,131,.17); border-color:#087661; }
   .tabs:has([data-filter=positive]:not([hidden])) .tab { padding-inline:2px; font-size:11px; white-space:nowrap; }
   .praise[hidden], .card-actions [hidden] { display:none; }
@@ -1379,7 +1378,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   @media (max-width:940px) { .doc-select {max-width:none} }
   @media (max-width:520px) {
     #language {font-size:11.5px;padding:4px 1px;}
-    .topbar-left .page-input {width:29px;}
+    .topbar-left .page-input {width:34px; appearance:textfield;}
+    .page-input::-webkit-inner-spin-button { appearance:none; }
     .sidebar-header {padding-inline:8px;}
     .tabs:has([data-filter=positive]:not([hidden])) .tab {flex:auto}
     .topbar-right {margin-left:auto;}
@@ -1389,6 +1389,101 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .topbar-left .doc-select {padding-inline:2px;}
     .topbar .btn {padding-inline:4px;}
     .sidebar-footer {flex-wrap:wrap}
+  }
+  .app { height:100dvh; }
+  .pdf-pane { touch-action:pan-x pan-y; overflow-anchor:none; min-width:0; min-height:0; }
+  #zoomLabel { border:0; background:none; color:var(--muted); cursor:pointer; padding:0; }
+  #networkBtn.live, #netStatus { color:#087661; background:#ecf8f3; border-color:#b9e5d6; }
+  #netDialog { max-height:92dvh; overflow-y:auto; }
+  #netDialog h2 { margin-bottom:4px; }
+  #netDialog .filename { color:var(--muted); }
+  #netDialog .btn { min-height:40px; justify-content:center; }
+  #netDialog .dialog-actions { gap:8px; }
+  #netDialog .dialog-actions .btn { flex:auto; }
+  #netDialog #netStop { color:var(--danger); }
+  #netStatus { padding:9px 12px; border-radius:8px; font-weight:600; }
+  #netMode { border:0; padding:0; margin:0; display:grid; gap:6px; min-width:0; }
+  #netMode legend { padding:0; margin-bottom:6px; font-weight:600; }
+  #netMode label { display:flex; align-items:center; gap:10px; border-radius:8px; border:1px solid var(--border); padding:10px 12px; cursor:pointer; }
+  #netMode label:has(:checked) { border-color:var(--blue); background:var(--blue-soft); color:var(--blue); font-weight:600; }
+  #netMode input { width:17px; height:17px; margin:0; accent-color:var(--blue); }
+  #netDialog #netQR { width:min(180px,33dvh); }
+  #netExpiry { display:flex; gap:6px; margin-top:6px; }
+  #netExpiry button { flex:1; padding-inline:4px; }
+  @media(max-width:900px) {
+    #copyMd { font-size:12px; }
+    #netDialog { padding:16px; }
+    #netDialog .btn, #netDialog select, #netMode label { min-height:44px; }
+  }
+  @media(pointer:coarse) {
+    input:not([type=radio]):not([type=checkbox]), textarea, #netDialog select, #netDialog input:not([type=radio]), .composer-pop textarea, .reply-form input { font-size:16px; }
+  }
+  .page-wrap { -webkit-user-select:none; -webkit-touch-callout:none; }
+  .composer-pop textarea { -webkit-user-select:text; user-select:text; }
+  .pdf-pane.marking .page-wrap { touch-action:none; cursor:crosshair; }
+  .mobile-tools, #mark, #listToggle { display:none; }
+  #mark[aria-pressed=true], #listToggle[aria-expanded=true] {
+    background:var(--blue); color:white; border-color:var(--blue);
+  }
+  @media (any-pointer:coarse), (max-width:900px) {
+    #mark { display:inline-flex; }
+    .hint-chip, .divider { display:none; }
+  }
+  @media (max-width:900px) {
+    .reading .topbar {
+      flex-wrap:nowrap; flex:0 0 52px; padding:0 6px; gap:4px;
+      white-space:nowrap; overflow-x:auto;
+    }
+    .reading .topbar-left { width:auto; flex:none; }
+    .reading .topbar-center, .reading .topbar-right { gap:4px; margin:0; }
+    .reading .page-pill { padding:0; gap:2px; }
+    .reading .page-input { height:40px; width:36px; padding:0; font-size:16px; appearance:textfield; }
+    .reading .topbar .btn, .mobile-tools .btn, .composer-actions .btn {
+      justify-content:center; min-height:40px; padding:0 8px; font-weight:600; font-size:14px;
+    }
+    .reading .topbar .btn-icon { width:36px; font-size:18px; }
+    #zoomLabel { display:none; }
+    #zoomFit, #listToggle { display:inline-flex; }
+    #networkBtn { font-size:12px; padding-inline:6px; }
+    .pdf-pane { padding:8px 4px 48px; gap:28px; }
+    .page-wrap { width:calc(100% * var(--zoom)); cursor:default; }
+    .page-num-tag { top:-5px; }
+    .page-wrap:first-child .page-num-tag { display:none; }
+    .pdf-pane:not(.with-comments) .saved-mark { display:none; }
+    .sidebar { display:none; flex:0 0 48%; width:100%; overflow-y:auto; }
+    .sidebar.shown { display:flex; }
+    .sidebar .mobile-tools .btn { padding-inline:6px; font-size:12px; }
+    .sidebar .mobile-tools #reloadPdf { font-size:0; }
+    .sidebar .mobile-tools #sourceBtn { max-width:100px; overflow:hidden; white-space:nowrap; }
+    .mobile-tools { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:8px 10px 0; }
+    .mobile-tools .doc-select { flex:1; min-width:62px; width:0; height:40px; font-size:16px; }
+    #language { min-height:36px; }
+    .sidebar-header { padding:8px 10px; }
+    .comment-list { min-height:120px; }
+    .sidebar-footer { padding-bottom:max(5px,env(safe-area-inset-bottom)); }
+    .sidebar-footer .btn { min-height:34px; }
+    #reloadPdf { font-size:0; gap:0; min-width:36px; }
+    #reloadPdf::after { content:"↻"; font-size:20px; line-height:1; }
+    .composer-pop {
+      position:fixed; inset:auto 8px max(8px,env(safe-area-inset-bottom),var(--keyboard,0px)) !important;
+      width:auto; max-height:min(75dvh,calc(100dvh - var(--keyboard,0px) - 16px)); overflow:auto;
+    }
+    .composer-pop textarea, .reply-form input { font-size:16px; }
+    .toast { max-width:96vw; white-space:normal; width:max-content; }
+  }
+  @media (max-width:425px) {
+    .reading .topbar .btn { padding-inline:4px; font-size:13px; }
+    .reading .topbar .btn-icon { width:32px; }
+    .reading .topbar-center, .reading .topbar-right { gap:2px; }
+    .reading .topbar #networkBtn { font-size:11.5px; }
+  }
+  @media (max-width:360px) {
+    .reading .topbar { padding:0 3px; gap:2px; }
+    .reading .topbar .btn { padding-inline:3px; font-size:12px; }
+    .reading .page-input { width:30px; }
+    .reading .topbar .btn-icon { width:29px; }
+    .reading .topbar .page-pill { font-size:11px; }
+    html:lang(en) .reading .topbar #networkBtn { font-size:11px; gap:2px; }
   }
 </style>
 </head>
@@ -1408,14 +1503,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <option lang="zh-Hant" value="zh-Hant">繁體中文</option>
       </select>
       <span class="page-pill">
-        <input id="pageInput" class="page-input" type="number" min="1" value="1" />
+        <input id="pageInput" aria-label="{{pageNumber}}" inputmode="numeric" class="page-input" type="number" min="1" value="1" />
         <span>/ <span id="pageTotal">-</span></span>
       </span>
     </div>
 
     <div class="topbar-center">
       <button id="zoomOut" class="btn btn-icon" title="{{zoomOut}}">−</button>
-      <span id="zoomLabel" class="zoom-label">100%</span>
+      <button id="zoomLabel" class="zoom-label" title="{{fit}}" aria-label="{{fit}}">100%</button>
       <button id="zoomIn" class="btn btn-icon" title="{{zoomIn}}">＋</button>
       <button id="zoomFit" class="btn">{{fit}}</button>
       <span class="divider"></span>
@@ -1423,15 +1518,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="topbar-right">
+      <button class="btn" id="mark" aria-pressed="false">{{mark}}</button>
+      <button class="btn" id="listToggle" aria-expanded="false" aria-controls="comments">{{list}}</button>
       <button id="reloadPdf" class="btn" title="{{refreshTitle}}">{{refresh}}</button>
-      <button id="copyMd" class="btn" title="{{copyOpen}}">{{copyOpen}}</button>
+      <button class="btn" id="networkBtn">Tailscale</button>
       <button id="sharePdf" class="btn btn-primary" disabled>{{share}}</button>
     </div>
   </header>
 
   <div class="workspace">
     <main id="pdfPane" class="pdf-pane"></main>
-    <aside class="sidebar">
+    <aside class="sidebar" id="comments">
+      <div class="mobile-tools"></div>
       <div class="sidebar-header">
         <div class="sidebar-title-row">
           <span class="sidebar-title">{{comments}}</span>
@@ -1451,7 +1549,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div id="commentList" class="comment-list"></div>
       <footer class="sidebar-footer">
         <button class="btn" id="aiBtn">{{ai}}</button>
-        <button class="btn" id="networkBtn">Tailscale</button>
+        <button id="copyMd" class="btn" title="{{copyOpen}}">{{copyOpen}}</button>
         <a href="/api/software" download="paper-review-source.zip">{{code}}</a>
       </footer>
     </aside>
@@ -1481,17 +1579,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div id="netStatus"></div>
     <img id="netQR" alt="{{qr}}">
     <input id="netUrl" readonly aria-label="{{link}}">
+    <div class="field">{{changeDeadline}}
+      <div id="netExpiry">
+        <button class="btn" data-minutes="30">{{half}}</button>
+        <button class="btn" data-minutes="60">{{hour}}</button>
+        <button class="btn" data-minutes="180">{{hours}}</button>
+      </div>
+    </div>
     <div class="dialog-actions">
       <button class="btn" id="netStop">{{stop}}</button>
       <button class="btn btn-primary" id="netCopy">{{copyLink}}</button>
     </div>
   </div>
   <div id="netOptions" hidden>
-    <label class="field">{{mode}}<select id="netMode">
-      <option value="personal">{{mine}}</option>
-      <option value="friend">{{friend}}</option>
-      <option value="send">{{taildrop}}</option>
-    </select></label>
+    <fieldset id="netMode">
+      <legend>{{mode}}</legend>
+      <label><input type="radio" name="netMode" value="personal" checked>{{mine}}</label>
+      <label><input type="radio" name="netMode" value="friend">{{friend}}</label>
+      <label><input type="radio" name="netMode" value="send">{{taildrop}}</label>
+    </fieldset>
     <label class="field" id="netLoginField" hidden>{{login}}
       <input type="email" id="netLogin" placeholder="name@example.com" autocomplete="off"></label>
     <label class="field" id="netMinutesField">{{duration}}<select id="netMinutes">
@@ -1597,6 +1703,62 @@ const editDialog = byId("editDialog"), shareDialog = byId("shareDialog"), import
 document.querySelectorAll("[data-close]").forEach(btn => btn.onclick = () => btn.closest("dialog").close());
 
 const remote = document.body.dataset.live;
+const compact = matchMedia("(max-width: 900px)");
+const mark = byId("mark"), listToggle = byId("listToggle"), zoomFit = byId("zoomFit");
+function setMarking(on) {
+  pdfPane.classList.toggle("marking", on);
+  mark.setAttribute("aria-pressed", String(on));
+  mark.textContent = on ? ui.cancelMark : ui.mark;
+}
+function showList(on) {
+  pdfPane.classList.toggle("with-comments", on);
+  byId("comments").classList.toggle("shown", on);
+  listToggle.setAttribute("aria-expanded", String(on));
+}
+mark.onclick = () => {
+  if (state.draft) { byId("draftText")?.focus(); return; }
+  const on = !pdfPane.classList.contains("marking");
+  setMarking(on);
+  if (on) {
+    showList(false);
+    showToast(ui.markHint);
+  } else toastEl.classList.remove("show");
+};
+listToggle.onclick = () => {
+  setMarking(false);
+  toastEl.classList.remove("show");
+  showList(!byId("comments").classList.contains("shown"));
+};
+function updateZoomLabel() {
+  zoomLabel.textContent = Math.round(state.zoom * 100) + "%";
+  zoomFit.textContent = compact.matches ? (state.zoom === 1 ? ui.columnFit : ui.fullFit) : ui.fit;
+}
+function layoutTools() {
+  if (!state.doc) return;
+  document.body.classList.add("reading");
+  setMarking(false);
+  showList(false);
+  const files = [byId("openFile"), docSelect, byId("sourceBtn"), byId("language")];
+  const reload = byId("reloadPdf"), share = byId("sharePdf");
+  if (compact.matches) {
+    document.querySelector(".mobile-tools").append(...files, reload, share);
+  } else {
+    document.querySelector(".page-pill").before(...files);
+    byId("networkBtn").before(reload);
+    byId("networkBtn").after(share);
+  }
+  updateZoomLabel();
+}
+compact.addEventListener("change", layoutTools);
+layoutTools();
+function keepEditorVisible() {
+  const v = window.visualViewport;
+  if (!v || !compact.matches || v.scale !== 1) return;
+  pdfPane.style.setProperty("--keyboard", Math.max(0, innerHeight - v.height - v.offsetTop) + "px");
+}
+window.visualViewport?.addEventListener("resize", keepEditorVisible);
+window.visualViewport?.addEventListener("scroll", keepEditorVisible);
+
 const languageMenu = byId("language");
 languageMenu.value = language;
 languageMenu.onchange = () => {
@@ -1678,9 +1840,10 @@ byId("aiApply").onclick = async () => {
 };
 
 const net = (action, payload={})=>api("/api/tailscale/"+action,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+const selectedMode = () => byId("netMode").querySelector(":checked").value;
 let devices = [];
 async function chooseMode() {
-  const mode = byId("netMode").value;
+  const mode = selectedMode();
   const drop = mode==="send", friend = mode==="friend";
   problem(netDialog);
   byId("netLoginField").hidden = !friend;
@@ -1695,7 +1858,7 @@ async function chooseMode() {
   byId("netDevice").replaceChildren(new Option(ui.loading,""));
   try {
     devices = await net("targets");
-    if (byId("netMode").value!=="send") return;
+    if (selectedMode()!=="send") return;
     byId("netDevice").replaceChildren(new Option(ui.chooseDevice,""),...devices.map((d,i)=>new Option(d.name,i)));
     if (!devices.length) problem(netDialog,ui.noDevices);
     if (!docComments().length) problem(netDialog,ui.needComments);
@@ -1706,7 +1869,12 @@ function displaySession(session) {
   byId("netActive").hidden = !session;
   byId("netOptions").hidden = byId("netStart").hidden = !!session;
   byId("netName").textContent = session ? session.doc : state.doc;
-  if (!session) { byId("netMode").value="personal";chooseMode();return; }
+  if (!session && remote) {
+    byId("netOptions").hidden = byId("netStart").hidden = true;
+    problem(netDialog,ui.stopped);
+    return;
+  }
+  if (!session) { byId("netMode").querySelector("[value=personal]").checked=true;chooseMode();return; }
   byId("netQR").hidden = !session.qr;
   if (session.qr) byId("netQR").src = session.qr;
   byId("netUrl").value = session.url;
@@ -1724,19 +1892,31 @@ byId("netDevice").onchange = ()=>byId("netStart").disabled = !byId("netDevice").
 byId("netCopy").onclick = ()=>copyField(byId("netUrl"),byId("netCopy"));
 async function changeSession(action) {
   problem(netDialog);
-  netDialog.querySelectorAll("button,select").forEach(el=>el.disabled=true);
+  netDialog.querySelectorAll("button,select,input").forEach(el=>el.disabled=true);
   netDialog.oncancel = e=>e.preventDefault();
   try { await action(); } catch(e) { problem(netDialog,e.message); }
   finally {
     netDialog.oncancel = null;
-    netDialog.querySelectorAll("button,select").forEach(el=>el.disabled=false);
+    netDialog.querySelectorAll("button,select,input").forEach(el=>el.disabled=false);
   }
 }
 byId("netStop").onclick = () => changeSession(async()=> {
-  await net("stop");displaySession(null);netDialog.close();showToast(ui.stopped);
+  if (!confirm(ui.confirmStop)) return;
+  await net("stop");
+  netDialog.close();
+  if (remote) {
+    document.querySelector(".app").textContent = ui.stopped;
+  } else {
+    displaySession(null);
+    showToast(ui.stopped);
+  }
 });
+byId("netExpiry").onclick = e => {
+  const minutes = Number(e.target.dataset.minutes);
+  if (minutes) changeSession(async () => displaySession(await net("duration",{minutes})));
+};
 byId("netStart").onclick = () => changeSession(async()=> {
-  const mode=byId("netMode").value;
+  const mode=selectedMode();
   if(mode==="send"){
     const device=devices[byId("netDevice").value];
     if(!device || !confirm(fmt(ui.confirmSend,device.name,state.doc))) return;
@@ -2001,13 +2181,15 @@ function drawDraft(layer, rects, textMode) {
 }
 
 function renderPages() {
+  setMarking(false);
+  state.draft = null;
   loadTextIndex();
+  pdfPane.style.setProperty("--zoom",state.zoom);
   pdfPane.innerHTML = "";
   for (const pg of state.pages) {
     const wrap = document.createElement("div");
     wrap.className = "page-wrap";
     wrap.dataset.page = String(pg.index);
-    wrap.style.setProperty("--zoom", state.zoom);
     wrap.style.aspectRatio = pg.width+" / "+pg.height;
 
     const tag = document.createElement("div");
@@ -2028,11 +2210,11 @@ function renderPages() {
     attachDrawHandlers(wrap, pg.index);
     pdfPane.appendChild(wrap);
   }
-  zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
+  updateZoomLabel();
 }
 
 function attachDrawHandlers(wrap, pageNum) {
-  let dragging = false;
+  let pointer = null;
   let sx = 0, sy = 0;
   let forceBox = false;
   const layer = wrap.querySelector(".overlay-layer");
@@ -2046,24 +2228,35 @@ function attachDrawHandlers(wrap, pageNum) {
     if (first === null) return null;
     return textSelection(pageNum, first, characterAt(pageNum, x, y, false));
   }
-  wrap.addEventListener("pointercancel", () => {
-    dragging = false;
+  function cancelDraw() {
+    pointer = null;
+    if (cancelDrawing === cancelDraw) cancelDrawing = null;
     drawDraft(layer, [], false);
-  });
+  }
+  function cancelPointer(e) {
+    if (pointer !== e.pointerId) return;
+    cancelDraw();
+    setMarking(false);
+  }
+  wrap.addEventListener("pointercancel", cancelPointer);
+  wrap.addEventListener("lostpointercapture", cancelPointer);
 
   wrap.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
-    if (e.target.closest(".composer-pop") || e.target.closest(".ann-pin") || e.target.closest(".ann-rect")) return;
-    closeComposer();
+    if (e.button !== 0 || !e.isPrimary || pinch || pointer !== null) return;
+    if (e.pointerType === "touch" && !pdfPane.classList.contains("marking")) return;
+    if (e.target.closest(".composer-pop, .ann-pin, .ann-rect, .ann-rect-badge")) return;
+    if (e.pointerType !== "touch") closeComposer();
     [sx,sy] = position(e);
-    forceBox = e.shiftKey;
-    dragging = true;
+    forceBox = e.shiftKey || e.pointerType === "touch";
+    pointer = e.pointerId;
+    cancelDrawing = cancelDraw;
     wrap.setPointerCapture(e.pointerId);
   });
 
   wrap.addEventListener("pointermove", (e) => {
+    if (pinch || !e.isPrimary || (pointer !== null && e.pointerId !== pointer)) return;
     const [x,y] = position(e);
-    if (!dragging) {
+    if (pointer === null) {
       wrap.style.cursor = !e.shiftKey && characterAt(pageNum,x,y,true) !== null ? "text" : "crosshair";
       return;
     }
@@ -2072,12 +2265,18 @@ function attachDrawHandlers(wrap, pageNum) {
   });
 
   wrap.addEventListener("pointerup", async (e) => {
-    if (!dragging) return;
-    dragging = false;
+    if (pointer !== e.pointerId) return;
+    pointer = null;
+    setMarking(false);
+    toastEl.classList.remove("show");
+    cancelDrawing = null;
+    if (pinch) return;
+    if (e.pointerType === "touch") closeComposer();
     wrap.releasePointerCapture(e.pointerId);
     const [cx,cy] = position(e);
     const w = Math.abs(cx-sx), h = Math.abs(cy-sy);
-    const isPin = w*wrap.clientWidth < 4 && h*wrap.clientHeight < 4;
+    const isPin = e.pointerType === "touch" ? w < .012 && h < .012
+      : w*wrap.clientWidth < 4 && h*wrap.clientHeight < 4;
     if (!isPin && !forceBox) await textReady;
     if (!wrap.isConnected) return;
     let draft = isPin ? null : selectionAt(cx,cy);
@@ -2141,7 +2340,8 @@ function openComposer(wrap, draft) {
     ta.placeholder = praise.checked ? ui.draftPraise : ui.draft;
     ta.focus({preventScroll:true});
   };
-  pop.scrollIntoView({block:"nearest", inline:"nearest"});
+  if (compact.matches) keepEditorVisible();
+  else pop.scrollIntoView({block:"nearest", inline:"nearest"});
   ta.focus({preventScroll:true});
   const submit = async () => {
     const text = ta.value.trim();
@@ -2234,28 +2434,29 @@ function renderOverlays() {
       const isRect = Boolean(rects) || (w || 0) >= 0.008 || (h || 0) >= 0.008;
       if (isRect && st !== "deleted") {
         const list = rects || [[x, y, w, h]];
+        const textMark = c.selection_rects?.length > 0;
+        const style = `${stCls}${c.positive ? " positive" : c.resolved ? " resolved" : ""}${isActive ? " active" : ""}${textMark ? " text-mark" : ""}`;
         list.forEach((rc, idx) => {
           const el = document.createElement("div");
-          el.className = `ann-rect${stCls}${c.positive ? " positive" : c.resolved ? " resolved" : ""}${isActive ? " active" : ""}`;
-          if (c.selection_rects) el.classList.add("text-mark");
+          el.className = "ann-rect saved-mark" + style;
           el.style.left = `${rc[0] * 100}%`; el.style.top = `${rc[1] * 100}%`;
           el.style.width = `${rc[2] * 100}%`; el.style.height = `${rc[3] * 100}%`;
-          if (idx === 0) {
-            const badge = document.createElement("div");
-            badge.className = "ann-rect-badge";
-            badge.textContent = c.number;
-            if (c.selection_rects) {
-              badge.style.left = (8 - rc[0] * wrap.clientWidth) + "px";
-              badge.style.top = "calc(50% - 10px)";
-            }
-            el.appendChild(badge);
-          }
           el.onclick = (e) => { e.stopPropagation(); selectComment(c.id, false); };
+          if (idx === 0) {
+            // Anchor to the page, not a pixel offset measured inside the highlight.
+            const badge = document.createElement("div");
+            badge.className = "ann-rect-badge saved-mark" + style;
+            badge.textContent = c.number;
+            if (!textMark) badge.style.left = `${rc[0] * 100}%`;
+            badge.style.top = `${(rc[1] + (textMark ? rc[3] / 2 : 0)) * 100}%`;
+            badge.onclick = el.onclick;
+            ov.appendChild(badge);
+          }
           ov.appendChild(el);
         });
       } else {
         const pin = document.createElement("div");
-        pin.className = `ann-pin${stCls}${c.positive ? " positive" : c.resolved ? " resolved" : ""}${isActive ? " active" : ""}`;
+        pin.className = `ann-pin saved-mark${stCls}${c.positive ? " positive" : c.resolved ? " resolved" : ""}${isActive ? " active" : ""}`;
         pin.style.left = `${x * 100}%`; pin.style.top = `${y * 100}%`;
         pin.innerHTML = `<span>${c.number}</span>`;
         pin.onclick = (e) => { e.stopPropagation(); selectComment(c.id, false); };
@@ -2359,7 +2560,7 @@ function renderSidebar() {
     commentList.innerHTML = `
       <div class="empty-state">
         {{empty}}<br />
-        ${ui.emptyHint}
+        ${compact.matches ? ui.markHint : ui.emptyHint}
       </div>
     `;
     return;
@@ -2471,13 +2672,15 @@ function replaceComment(updated) {
 }
 
 function selectComment(id, scrollPdf) {
+  if (compact.matches) showList(true);
+  setMarking(false);
   state.activeId = id;
   renderSidebar();
   renderOverlays();
   scrollCardIntoView(id);
   if (scrollPdf) {
     const c = state.comments.find((x) => x.id === id);
-    if (c) scrollToPage(c.disp_page || c.page, c.disp_y ?? c.y);
+    if (c) scrollToPage(c.disp_page || c.page, c.disp_y ?? c.y, c.disp_x ?? c.x);
   }
 }
 
@@ -2486,11 +2689,12 @@ function scrollCardIntoView(id) {
   if (el) el.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
-function scrollToPage(pageNum, yFrac = 0) {
+function scrollToPage(pageNum, yFrac = 0, xFrac = null) {
   const wrap = pdfPane.querySelector(`.page-wrap[data-page="${pageNum}"]`);
   if (!wrap) return;
-  const top = wrap.offsetTop + Math.max(0, yFrac - 0.25) * wrap.offsetHeight;
-  pdfPane.scrollTo({ top: Math.max(0, top - 16), behavior: "smooth" });
+  const top = wrap.offsetTop + Math.max(0, yFrac * wrap.offsetHeight - pdfPane.clientHeight * .25);
+  const left = xFrac == null ? pdfPane.scrollLeft : wrap.offsetLeft + xFrac * wrap.offsetWidth - pdfPane.clientWidth / 2;
+  pdfPane.scrollTo({ top: Math.max(0, top - 16), left: Math.max(0, left), behavior: "smooth" });
   pageInput.value = String(pageNum);
 }
 
@@ -2528,9 +2732,81 @@ pdfPane.addEventListener("scroll", () => {
   if (document.activeElement !== pageInput) pageInput.value = String(cur);
 });
 
-document.getElementById("zoomIn").onclick = () => { state.zoom = Math.min(2.0, +(state.zoom + 0.15).toFixed(2)); renderPages(); renderOverlays(); };
-document.getElementById("zoomOut").onclick = () => { state.zoom = Math.max(0.6, +(state.zoom - 0.15).toFixed(2)); renderPages(); renderOverlays(); };
-document.getElementById("zoomFit").onclick = () => { state.zoom = 1.0; renderPages(); renderOverlays(); };
+// Keep the same point on the paper under the fingers, even across page gaps.
+function paperPoint(x, y) {
+  const page = document.elementFromPoint(x, y)?.closest(".page-wrap")
+    || Array.from(pdfPane.children).find(w => w.getBoundingClientRect().bottom >= y)
+    || pdfPane.lastElementChild;
+  const rect = page.getBoundingClientRect();
+  return { page, u:(x-rect.left)/rect.width, v:(y-rect.top)/rect.height };
+}
+function zoomAt(scale, x, y, anchor) {
+  if (!state.pages.length) return;
+  const pane = pdfPane.getBoundingClientRect();
+  const atTop = y == null && pdfPane.scrollTop === 0;
+  x ??= pane.left + pdfPane.clientWidth / 2;
+  y ??= pane.top + Math.min(100, pdfPane.clientHeight / 4);
+  const { page, u, v } = anchor || paperPoint(x, y);
+  state.zoom = Math.max(.6, Math.min(5, scale));
+  pdfPane.style.setProperty("--zoom", state.zoom);
+  updateZoomLabel();
+  const after = page.getBoundingClientRect();
+  pdfPane.scrollLeft += after.left + u * after.width - x;
+  if (!atTop) pdfPane.scrollTop += after.top + v * after.height - y;
+}
+byId("zoomIn").onclick = () => zoomAt(+(state.zoom + .15).toFixed(2));
+byId("zoomOut").onclick = () => zoomAt(+(state.zoom - .15).toFixed(2));
+zoomLabel.onclick = () => zoomAt(1);
+zoomFit.onclick = () => {
+  const column = compact.matches && state.zoom === 1;
+  zoomAt(column ? 2.25 : 1);
+  if (column) {
+    const page = pdfPane.firstElementChild;
+    pdfPane.scrollLeft = page.offsetLeft + .28 * page.offsetWidth - pdfPane.clientWidth / 2;
+  }
+};
+pdfPane.addEventListener("wheel", e => {
+  if (!e.ctrlKey && !e.metaKey) return;
+  e.preventDefault();
+  const delta = e.deltaY * (e.deltaMode === 1 ? 16 : 1);
+  zoomAt(state.zoom * Math.exp(-delta * .01), e.clientX, e.clientY);
+}, {passive:false});
+
+let pinch = null;
+let cancelDrawing = null;
+function twoFingers(e) {
+  const [a,b] = e.touches;
+  return {x:(a.clientX+b.clientX)/2, y:(a.clientY+b.clientY)/2,
+    distance:Math.max(1, Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY))};
+}
+pdfPane.addEventListener("touchstart", e => {
+  if (e.touches.length !== 2 || e.target.closest(".composer-pop") || !state.pages.length) return;
+  if (e.cancelable) e.preventDefault();
+  const point = twoFingers(e);
+  pinch = { ...point, zoom:state.zoom, anchor:paperPoint(point.x, point.y) };
+  cancelDrawing?.();
+  if (state.draft) renderOverlays();
+}, {passive:false});
+pdfPane.addEventListener("touchmove", e => {
+  if (!pinch || e.touches.length !== 2) return;
+  if (e.cancelable) e.preventDefault();
+  const next = twoFingers(e);
+  const scale = pinch.zoom * next.distance / pinch.distance;
+  zoomAt(Math.abs(scale - 1) < .015 ? 1 : scale, next.x, next.y, pinch.anchor);
+}, {passive:false});
+for (const name of ["touchend","touchcancel"]) {
+  pdfPane.addEventListener(name, e => { if (e.touches.length < 2) pinch = null; });
+}
+// Safari on a Mac sends gesture events for trackpad pinches.
+let gestureZoom;
+pdfPane.addEventListener("gesturestart", e => {
+  e.preventDefault();
+  gestureZoom = state.zoom;
+});
+pdfPane.addEventListener("gesturechange", e => {
+  e.preventDefault();
+  if (!pinch && gestureZoom && e.scale) zoomAt(gestureZoom * e.scale, e.clientX, e.clientY);
+});
 document.getElementById("reloadPdf").onclick = () => loadDocument(true);
 
 document.getElementById("copyMd").onclick = async () => {
@@ -2549,7 +2825,7 @@ document.getElementById("copyMd").onclick = async () => {
 };
 
 setInterval(async () => {
-  if (!state.doc || document.querySelector("dialog[open]")) return;
+  if (!state.doc || !pdfPane.isConnected || document.querySelector("dialog[open]")) return;
   try {
     const meta = await api(`/api/doc?doc=${encodeURIComponent(state.doc)}`);
     if (state.draft || document.querySelector(".reply-form input:focus,dialog[open]")) return;
@@ -2636,7 +2912,10 @@ class ReviewHandler(BaseHTTPRequestHandler):
         if self.command == "POST":
             if route == "/api/comments" or re.fullmatch(r"/api/comments/[0-9a-f]{10}/reply", route):
                 return True
-            return not self.guest and route in {"/api/share", "/api/comments/resolve", "/api/comments/resolve-all", "/api/comments/resolve-stale"}
+            return not self.guest and route in {
+                "/api/share", "/api/comments/resolve", "/api/comments/resolve-all", "/api/comments/resolve-stale",
+                "/api/tailscale/status", "/api/tailscale/duration", "/api/tailscale/stop",
+            }
         return (not self.guest and self.command in {"PATCH", "DELETE"}
                 and bool(re.fullmatch(r"/api/comments/[0-9a-f]{10}", route)))
 
@@ -2833,7 +3112,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             payload = self._read_json()
             try:
                 if path == "/api/tailscale/status":
-                    active = SHARING.details()
+                    active = self.live.details() if self.live else SHARING.details()
                     if not active:
                         tailscale.identity()
                     self._send_json({"session": active})
@@ -2844,8 +3123,10 @@ class ReviewHandler(BaseHTTPRequestHandler):
                     if payload["mode"] == "friend" and not guest:
                         raise ValueError("共有する相手を指定してください。")
                     self._send_json(SHARING.start(ReviewHandler, doc_key, guest, payload["minutes"]))
+                elif path == "/api/tailscale/duration":
+                    self._send_json(SHARING.set_duration(payload["minutes"], self.live))
                 elif path == "/api/tailscale/stop":
-                    SHARING.stop()
+                    SHARING.stop(self.live)
                     self._send_json({"stopped": True})
                 elif path == "/api/tailscale/targets":
                     self._send_json(tailscale.targets())
