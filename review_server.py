@@ -1466,11 +1466,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .sidebar-footer .btn { min-height:34px; }
     #reloadPdf { font-size:0; gap:0; min-width:36px; }
     #reloadPdf::after { content:"↻"; font-size:20px; line-height:1; }
-    .composer-pop {
-      position:fixed; inset:auto 8px max(8px,env(safe-area-inset-bottom),var(--keyboard,0px)) !important;
-      width:auto; max-height:min(75dvh,calc(100dvh - var(--keyboard,0px) - 16px)); overflow:auto;
+    /* Reserve space below the PDF so the editor and the selection never overlap. */
+    .app:has(> .composer-pop) {
+      padding-top:var(--editor-top,0px);
+      height:calc(var(--editor-top,0px) + var(--editor-height,100dvh));
+    }
+    .app > .composer-pop {
+      position:static; flex:none; width:auto; padding:8px 10px;
+      padding-bottom:max(8px,env(safe-area-inset-bottom));
+      border-radius:12px 12px 0 0; max-height:65%; overflow:auto;
     }
     .composer-pop textarea, .reply-form input { font-size:16px; }
+    .composer-pop textarea { display:block; resize:none; min-height:0; height:clamp(44px,16vh,76px); }
+    .app.short-editor .composer-quote { white-space:nowrap; margin-bottom:6px; padding-block:3px; }
+    .app.short-editor .composer-pop { padding-block:6px; }
+    .app.short-editor textarea#draftText { height:44px; }
+    .app.short-editor .composer-actions { margin-top:4px; }
     .toast { max-width:96vw; white-space:normal; width:max-content; }
   }
   @media (max-width:425px) {
@@ -1750,13 +1761,42 @@ function layoutTools() {
     byId("networkBtn").after(share);
   }
   updateZoomLabel();
+  const editor = document.querySelector(".composer-pop");
+  if (editor && state.draft) {
+    const page = pdfPane.querySelector(`.page-wrap[data-page="${state.draft.page}"]`);
+    placeComposer(editor, page);
+  }
 }
 compact.addEventListener("change", layoutTools);
 layoutTools();
+function placeComposer(editor, page) {
+  if (compact.matches) {
+    document.querySelector(".app").appendChild(editor);
+    keepEditorVisible();
+  } else {
+    page.appendChild(editor);
+    editor.scrollIntoView({block:"nearest", inline:"nearest"});
+  }
+}
 function keepEditorVisible() {
+  const app = document.querySelector(".app");
   const v = window.visualViewport;
-  if (!v || !compact.matches || v.scale !== 1) return;
-  pdfPane.style.setProperty("--keyboard", Math.max(0, innerHeight - v.height - v.offsetTop) + "px");
+  if (!compact.matches || !app.querySelector(":scope > .composer-pop") || (v && v.scale !== 1)) return;
+  const height = v?.height ?? innerHeight;
+  app.style.setProperty("--editor-top", Math.max(0, v?.pageTop ?? 0) + "px");
+  app.style.setProperty("--editor-height", height + "px");
+  app.classList.toggle("short-editor", height < 440);
+
+  // Scroll the paper, not the document or the focused textarea.
+  const marks = pdfPane.querySelectorAll(".draft-rect, .ann-pin:not(.saved-mark)");
+  if (!marks.length) return;
+  const pane = pdfPane.getBoundingClientRect();
+  const first = marks[0].getBoundingClientRect();
+  const last = marks[marks.length - 1].getBoundingClientRect();
+  if (first.top < pane.top + 8 || last.bottom > pane.bottom - 8) {
+    const span = Math.min(pane.height, last.bottom - first.top);
+    pdfPane.scrollTop += first.top - pane.top - (pane.height - span) / 2;
+  }
 }
 window.visualViewport?.addEventListener("resize", keepEditorVisible);
 window.visualViewport?.addEventListener("scroll", keepEditorVisible);
@@ -2184,6 +2224,7 @@ function drawDraft(layer, rects, textMode) {
 
 function renderPages() {
   setMarking(false);
+  document.querySelector(".app > .composer-pop")?.remove();
   state.draft = null;
   loadTextIndex();
   pdfPane.style.setProperty("--zoom",state.zoom);
@@ -2336,17 +2377,15 @@ function openComposer(wrap, draft) {
       </div>
     </div>
   `;
-  wrap.appendChild(pop);
+  placeComposer(pop, wrap);
 
   const ta = pop.querySelector("#draftText");
   const praise = pop.querySelector("#draftPositive");
   praise.onchange = () => {
     ta.placeholder = praise.checked ? ui.draftPraise : ui.draft;
-    ta.focus({preventScroll:true});
+    if (!compact.matches) ta.focus({preventScroll:true});
   };
-  if (compact.matches) keepEditorVisible();
-  else pop.scrollIntoView({block:"nearest", inline:"nearest"});
-  ta.focus({preventScroll:true});
+  if (!compact.matches) ta.focus({preventScroll:true});
   const submit = async () => {
     const text = ta.value.trim();
     if (!text) { ta.focus(); return; }
