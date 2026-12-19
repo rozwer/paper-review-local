@@ -86,10 +86,12 @@ def _extract_pdf_lines(pdf_path: Path) -> list[dict]:
                 if b.get("type") != 0:
                     continue
                 for ln in b.get("lines", []):
-                    chars, cboxes = [], []
+                    chars, cboxes, spaces = [], [], []
                     for sp in ln.get("spans", []):
                         for ch in sp.get("chars", []):
                             c = ch.get("c", "")
+                            if c.isspace() and chars and (not spaces or spaces[-1] != len(chars)):
+                                spaces.append(len(chars))
                             if c and not c.isspace():
                                 x0, y0, x1, y1 = ch["bbox"]
                                 chars.append(c)
@@ -104,7 +106,7 @@ def _extract_pdf_lines(pdf_path: Path) -> list[dict]:
                         by0 = min(r[1] for r in cboxes)
                         bx1 = max(r[2] for r in cboxes)
                         by1 = max(r[3] for r in cboxes)
-                        raw_lines.append({"p": pno, "t": "".join(chars), "b": [bx0, by0, bx1, by1], "c": cboxes})
+                        raw_lines.append({"p": pno, "t": "".join(chars), "spaces": spaces, "b": [bx0, by0, bx1, by1], "c": cboxes})
 
             right_ys = [(r["b"][1], r["b"][3]) for r in raw_lines if r["b"][0] >= 0.48]
 
@@ -147,7 +149,15 @@ def _extract_pdf_lines(pdf_path: Path) -> list[dict]:
     return lines_out
 
 
+_INDEX_LOCK = threading.Lock()
+
+
 def get_build_index(doc_key: str, mtime=None):
+    with _INDEX_LOCK:
+        return _load_build_index(doc_key, mtime)
+
+
+def _load_build_index(doc_key: str, mtime=None):
     """Load or create a cached reading-order character/bbox index for a specific PDF build."""
     p = get_pdf_path(doc_key)
     cur_mtime = p.stat().st_mtime
@@ -162,6 +172,8 @@ def get_build_index(doc_key: str, mtime=None):
         try:
             with gzip.open(snap_file, "rt", encoding="utf-8") as f:
                 data = json.load(f)
+            if target_ms == cur_ms and data["lines"] and "spaces" not in data["lines"][0]:
+                raise ValueError("Regenerate legacy character index with word spacing")
             build = _hydrate_build(doc_key, target_ms, data["lines"])
             _BUILD_CACHE[ck] = build
             return build
@@ -708,7 +720,7 @@ def resolve_anchor(comment: dict) -> dict:
             **comment, "anchor_status": "current", "has_snap": has_snap,
             "disp_page": comment["page"], "disp_x": comment["x"], "disp_y": comment["y"],
             "disp_w": comment.get("w", 0.0), "disp_h": comment.get("h", 0.0),
-            "disp_rects": [], "new_quote": "",
+            "disp_rects": comment.get("selection_rects", []), "new_quote": "",
         }
 
     ck = (comment["id"], cur_ms)
@@ -778,7 +790,7 @@ def save_comments(doc_key: str, comments: list[dict]):
             doc = c["doc"]
             pg = c.get("page", 1)
             num = c.get("number", "?")
-            kind = "範囲" if (c.get("w", 0) >= 0.008 or c.get("h", 0) >= 0.008) else "ピン"
+            kind = "テキスト" if c.get("selection_rects") else "範囲" if (c.get("w", 0) >= 0.008 or c.get("h", 0) >= 0.008) else "ピン"
             lines.append(f"### #{num} [{doc} p.{pg}・{kind}]")
             quote = (c.get("quote") or "").strip()
             if quote:
@@ -904,6 +916,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .ann-pin.stale { background: var(--stale); opacity: 0.65; }
   .ann-pin.resolved { background: var(--green); opacity: 0.72; }
   .ann-pin.active { background: var(--blue); transform: translate(-50%, -100%) rotate(-45deg) scale(1.16); z-index: 8; opacity: 1; }
+  .ann-rect.text-mark, .draft-rect.text-mark {
+    border: none; border-radius: 1px; box-shadow: none;
+    background: rgba(255, 195, 30, 0.31);
+  }
+  .ann-rect.text-mark.moved { background: rgba(2, 132, 199, 0.19); }
+  .ann-rect.text-mark.resolved { background: rgba(5, 150, 105, 0.18); }
+  .ann-rect.text-mark.active, .draft-rect.text-mark { background: rgba(0, 97, 255, 0.22); }
   .ann-rect-badge {
     position: absolute; top: -11px; left: -11px; width: 21px; height: 21px; border-radius: 50%;
     background: var(--amber); color: #fff; border: 1.5px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,0.22);
@@ -1056,7 +1075,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <button id="zoomIn" class="btn btn-icon" title="拡大">＋</button>
       <button id="zoomFit" class="btn">幅に合わせる</button>
       <span class="divider"></span>
-      <span class="hint-chip">クリックでピン ／ ドラッグで範囲コメント</span>
+      <span class="hint-chip">文字をなぞって選択 ／ Shift＋ドラッグで範囲指定</span>
     </div>
 
     <div class="topbar-right">
@@ -1153,7 +1172,86 @@ async function loadComments() {
   renderOverlays();
 }
 
+// The index uses the same reading order and character offsets as revision tracking.
+let indexVersion = null;
+let textReady;
+const pageLines = new Map();
+function loadTextIndex() {
+  if (indexVersion === state.mtime) return;
+  const version = indexVersion = state.mtime;
+  pageLines.clear();
+  textReady = api(`/api/text?v=${version}`).then(lines => {
+    if (version !== state.mtime) return;
+    let offset = 0;
+    for (const line of lines) {
+      line.start = offset;
+      line.chars = Array.from(line.t);
+      offset += line.c.length;
+      if (!pageLines.has(line.p)) pageLines.set(line.p, []);
+      pageLines.get(line.p).push(line);
+    }
+  }).catch(() => {
+    indexVersion = null;
+    showToast("文字を取得できないため、範囲指定を使います。");
+  });
+}
+
+function characterAt(page, x, y, nearOnly) {
+  let best = null, distance = Infinity;
+  for (const line of pageLines.get(page) || []) {
+    const [l,t,r,b] = line.b;
+    if (nearOnly && (x < l-.004 || x > r+.004 || y < t || y > b)) continue;
+    const dy = Math.max(t-y, y-b, 0);
+    const dx = Math.max(l-x, x-r, 0);
+    const score = dy*5 + dx + Math.abs(y-(t+b)/2)*.15;
+    if (score >= distance) continue;
+    distance = score;
+    best = line;
+  }
+  if (!best) return null;
+  let index = null, gap = Infinity;
+  best.c.forEach(([l,t,r,b], i) => {
+    const d = Math.max(l-x, x-r, 0);
+    if (d < gap) { gap = d; index = best.start + i; }
+  });
+  return nearOnly && gap > .004 ? null : index;
+}
+
+function textSelection(page, a, b) {
+  const start = Math.min(a,b), end = Math.max(a,b)+1;
+  const rects = [], pieces = [];
+  for (const line of pageLines.get(page)) {
+    const lo = Math.max(0, start-line.start), hi = Math.min(line.c.length, end-line.start);
+    if (lo >= hi) continue;
+    const boxes = line.c.slice(lo,hi);
+    const x = Math.min(...boxes.map(r=>r[0])), y = Math.min(...boxes.map(r=>r[1]));
+    const right = Math.max(...boxes.map(r=>r[2])), bottom = Math.max(...boxes.map(r=>r[3]));
+    rects.push([x,y,right-x,bottom-y]);
+    let piece = "";
+    for (let i=lo; i<hi; i++) {
+      if (i>lo && line.spaces?.includes(i)) piece += " ";
+      piece += line.chars[i];
+    }
+    pieces.push(piece);
+  }
+  const x = Math.min(...rects.map(r=>r[0])), y = Math.min(...rects.map(r=>r[1]));
+  const w = Math.max(...rects.map(r=>r[0]+r[2]))-x, h = Math.max(...rects.map(r=>r[1]+r[3]))-y;
+  const quote = pieces.join("\n").replace(/([a-zA-Z0-9.,])\n(?=[a-zA-Z0-9])/g, "$1 ").replace(/\n/g, "");
+  return {page, x, y, w, h, rects, quote, selection:[start,end]};
+}
+
+function drawDraft(layer, rects, textMode) {
+  layer.querySelectorAll(".draft-rect").forEach(el => el.remove());
+  for (const [x,y,w,h] of rects) {
+    const el = document.createElement("div");
+    el.className = textMode ? "draft-rect text-mark" : "draft-rect";
+    Object.assign(el.style, { left: x*100+"%", top: y*100+"%", width: w*100+"%", height: h*100+"%" });
+    layer.appendChild(el);
+  }
+}
+
 function renderPages() {
+  loadTextIndex();
   pdfPane.innerHTML = "";
   const baseW = basePageWidth() * state.zoom;
   for (const pg of state.pages) {
@@ -1190,65 +1288,65 @@ function renderPages() {
 function attachDrawHandlers(wrap, pageNum) {
   let dragging = false;
   let sx = 0, sy = 0;
-  let draftEl = null;
+  let forceBox = false;
+  const layer = wrap.querySelector(".overlay-layer");
+  function position(e) {
+    const bounds = wrap.getBoundingClientRect();
+    return [Math.max(0, Math.min(1, (e.clientX-bounds.left)/bounds.width)),
+            Math.max(0, Math.min(1, (e.clientY-bounds.top)/bounds.height))];
+  }
+  function selectionAt(x, y) {
+    const first = forceBox ? null : characterAt(pageNum, sx, sy, true);
+    if (first === null) return null;
+    return textSelection(pageNum, first, characterAt(pageNum, x, y, false));
+  }
+  wrap.addEventListener("pointercancel", () => {
+    dragging = false;
+    drawDraft(layer, [], false);
+  });
 
   wrap.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
     if (e.target.closest(".composer-pop") || e.target.closest(".ann-pin") || e.target.closest(".ann-rect")) return;
     closeComposer();
-    const r = wrap.getBoundingClientRect();
-    sx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-    sy = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+    [sx,sy] = position(e);
+    forceBox = e.shiftKey;
     dragging = true;
     wrap.setPointerCapture(e.pointerId);
-
-    draftEl = document.createElement("div");
-    draftEl.className = "draft-rect";
-    draftEl.style.left = `${sx * 100}%`;
-    draftEl.style.top = `${sy * 100}%`;
-    draftEl.style.width = "0%";
-    draftEl.style.height = "0%";
-    wrap.querySelector(".overlay-layer").appendChild(draftEl);
   });
 
   wrap.addEventListener("pointermove", (e) => {
-    if (!dragging || !draftEl) return;
-    const r = wrap.getBoundingClientRect();
-    const cx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-    const cy = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
-    const x = Math.min(sx, cx), y = Math.min(sy, cy);
-    const w = Math.abs(cx - sx), h = Math.abs(cy - sy);
-    draftEl.style.left = `${x * 100}%`;
-    draftEl.style.top = `${y * 100}%`;
-    draftEl.style.width = `${w * 100}%`;
-    draftEl.style.height = `${h * 100}%`;
+    const [x,y] = position(e);
+    if (!dragging) {
+      wrap.style.cursor = !e.shiftKey && characterAt(pageNum,x,y,true) !== null ? "text" : "crosshair";
+      return;
+    }
+    const selected = selectionAt(x,y);
+    drawDraft(layer, selected?.rects || [[Math.min(x,sx),Math.min(y,sy),Math.abs(x-sx),Math.abs(y-sy)]], !!selected);
   });
 
   wrap.addEventListener("pointerup", async (e) => {
     if (!dragging) return;
     dragging = false;
     wrap.releasePointerCapture(e.pointerId);
-    const r = wrap.getBoundingClientRect();
-    const cx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-    const cy = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
-    const x = Math.min(sx, cx), y = Math.min(sy, cy);
-    const w = Math.abs(cx - sx), h = Math.abs(cy - sy);
-    const isPin = w < 0.012 && h < 0.012;
-    const draft = {
-      page: pageNum,
-      x: isPin ? sx : x,
-      y: isPin ? sy : y,
-      w: isPin ? 0 : w,
-      h: isPin ? 0 : h,
-      quote: "",
-    };
-    try {
-      const q = await api(`/api/quote?doc=${encodeURIComponent(state.doc)}&page=${pageNum}&x=${draft.x}&y=${draft.y}&w=${draft.w}&h=${draft.h}`);
-      draft.quote = q.quote || "";
-    } catch (_) {}
+    const [cx,cy] = position(e);
+    const w = Math.abs(cx-sx), h = Math.abs(cy-sy);
+    const isPin = w*wrap.clientWidth < 4 && h*wrap.clientHeight < 4;
+    if (!isPin && !forceBox) await textReady;
+    if (!wrap.isConnected) return;
+    let draft = isPin ? null : selectionAt(cx,cy);
+    if (!draft) {
+      draft = {
+        page: pageNum, x: isPin ? sx : Math.min(sx,cx), y: isPin ? sy : Math.min(sy,cy),
+        w: isPin ? 0 : w, h: isPin ? 0 : h, quote: "",
+      };
+      try {
+        const q = await api(`/api/quote?page=${pageNum}&x=${draft.x}&y=${draft.y}&w=${draft.w}&h=${draft.h}`);
+        draft.quote = q.quote || "";
+      } catch (_) {}
+    }
+    if (!wrap.isConnected) return;
     state.draft = draft;
-    if (draftEl) draftEl.remove();
-    draftEl = null;
     renderOverlays();
     openComposer(wrap, draft);
   });
@@ -1264,12 +1362,19 @@ function openComposer(wrap, draft) {
   const pop = document.createElement("div");
   pop.className = "composer-pop";
 
-  const px = (draft.x + draft.w) * 100;
-  const py = (draft.y + draft.h) * 100;
-  if (px > 56) pop.style.right = `${Math.max(2, 100 - draft.x * 100)}%`;
-  else pop.style.left = `${Math.min(62, px + 1.5)}%`;
-  if (py > 74) pop.style.bottom = `${Math.max(2, 100 - draft.y * 100)}%`;
-  else pop.style.top = `${Math.min(76, draft.y * 100)}%`;
+  const width = wrap.clientWidth;
+  const height = wrap.clientHeight;
+  const left = draft.x * width;
+  const right = (draft.x + draft.w) * width;
+  const limit = Math.max(6, width - 318);
+  const side = right + 320 < width ? right + 8 : (left > 320 ? left - 318 : left);
+  pop.style.left = Math.max(6, Math.min(limit, side)) + "px";
+  const bottom = (draft.y + draft.h) * height;
+  if (bottom + 225 > height && draft.y * height > 225) {
+    pop.style.bottom = (height - draft.y * height + 8) + "px";
+  } else {
+    pop.style.top = Math.max(0, Math.min(bottom + 8, height - 220)) + "px";
+  }
 
   pop.innerHTML = `
     ${draft.quote ? `<div class="composer-quote">${escapeHtml(draft.quote)}</div>` : ""}
@@ -1285,7 +1390,8 @@ function openComposer(wrap, draft) {
   wrap.appendChild(pop);
 
   const ta = pop.querySelector("#draftText");
-  ta.focus();
+  pop.scrollIntoView({block:"nearest", inline:"nearest"});
+  ta.focus({preventScroll:true});
   const submit = async () => {
     const text = ta.value.trim();
     if (!text) { ta.focus(); return; }
@@ -1300,7 +1406,7 @@ function openComposer(wrap, draft) {
         body: JSON.stringify({
           pdf_mtime: state.mtime, page: draft.page,
           x: draft.x, y: draft.y, w: draft.w, h: draft.h,
-          quote: draft.quote, text,
+          quote: draft.quote, selection: draft.selection, text,
         }),
       });
     } catch (error) {
@@ -1353,14 +1459,9 @@ function renderOverlays() {
     ov.innerHTML = "";
 
     if (state.draft && state.draft.page === pageNum) {
-      if (state.draft.w > 0 || state.draft.h > 0) {
-        const d = document.createElement("div");
-        d.className = "draft-rect";
-        d.style.left = `${state.draft.x * 100}%`;
-        d.style.top = `${state.draft.y * 100}%`;
-        d.style.width = `${state.draft.w * 100}%`;
-        d.style.height = `${state.draft.h * 100}%`;
-        ov.appendChild(d);
+      if (state.draft.rects || state.draft.w > 0 || state.draft.h > 0) {
+        const {x,y,w,h,rects} = state.draft;
+        drawDraft(ov, rects || [[x,y,w,h]], !!rects);
       } else {
         const p = document.createElement("div");
         p.className = "ann-pin active";
@@ -1383,9 +1484,19 @@ function renderOverlays() {
         list.forEach((rc, idx) => {
           const el = document.createElement("div");
           el.className = `ann-rect${stCls}${c.resolved ? " resolved" : ""}${isActive ? " active" : ""}`;
+          if (c.selection_rects) el.classList.add("text-mark");
           el.style.left = `${rc[0] * 100}%`; el.style.top = `${rc[1] * 100}%`;
           el.style.width = `${rc[2] * 100}%`; el.style.height = `${rc[3] * 100}%`;
-          if (idx === 0) el.innerHTML = `<div class="ann-rect-badge">${c.number}</div>`;
+          if (idx === 0) {
+            const badge = document.createElement("div");
+            badge.className = "ann-rect-badge";
+            badge.textContent = c.number;
+            if (c.selection_rects) {
+              badge.style.left = (8 - rc[0] * wrap.clientWidth) + "px";
+              badge.style.top = "calc(50% - 10px)";
+            }
+            el.appendChild(badge);
+          }
           el.onclick = (e) => { e.stopPropagation(); selectComment(c.id, false); };
           ov.appendChild(el);
         });
@@ -1733,6 +1844,17 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(e)}, HTTPStatus.NOT_FOUND)
             return
 
+        if path == "/api/text":
+            try:
+                build = get_build_index(doc_key, float(qs["v"][0]))
+                if not build:
+                    self._send_json({"error": "PDF changed"}, HTTPStatus.CONFLICT)
+                    return
+                self._send_json(build["lines"])
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
         if path == "/api/page":
             page_num = int(qs.get("page", ["1"])[0])
             dpi = int(qs.get("dpi", ["168"])[0])
@@ -1829,8 +1951,24 @@ class ReviewHandler(BaseHTTPRequestHandler):
             page = int(payload.get("page", 1))
             x, y = float(payload.get("x", 0.5)), float(payload.get("y", 0.5))
             w, h = float(payload.get("w", 0.0)), float(payload.get("h", 0.0))
+            selection = payload.get("selection")
+            if selection is not None:
+                build = get_build_index(doc_key, cur_mtime)
+                lo, hi = build["page_char_ranges"].get(page, (0, 0))
+                start, end = selection
+                if not (lo <= start < end <= hi):
+                    self._send_json({"error": "Invalid selection"}, HTTPStatus.BAD_REQUEST)
+                    return
+                _, rects, _ = _span_to_rects(build, start, end)
+                text = build["full_text"]
+                anchor_info = {
+                    "anchor_mode": "span", "char_start": start, "char_end": end,
+                    "context_before": text[max(0, start - 28):start], "context_after": text[end:end + 28],
+                    "selection_rects": rects,
+                }
+            else:
+                anchor_info = capture_char_anchor(doc_key, page, x, y, w, h)
             save_context_snap(cid, doc_key, page, x, y, w, h)
-            anchor_info = capture_char_anchor(doc_key, page, x, y, w, h)
             with _LOCK:
                 comments = load_comments(doc_key)
                 next_num = max((c.get("number", 0) for c in comments), default=0) + 1
