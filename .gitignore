@@ -7,3 +7,5 @@ review_snaps/
 __pycache__/
 .DS_Store
 .env*
+
+.paper-review/

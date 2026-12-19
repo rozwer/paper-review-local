@@ -10,6 +10,7 @@ import gzip
 import html
 import json
 import os
+import subprocess
 import threading
 import urllib.parse
 import uuid
@@ -21,6 +22,8 @@ from pathlib import Path
 
 import pymupdf as fitz
 
+import review_inputs as inputs
+
 AVAILABLE_PDFS: dict[str, Path] = {}
 
 
@@ -29,13 +32,14 @@ def review_dir(doc_key: str) -> Path:
     return pdf.with_name(pdf.name + ".review")
 
 
+_IMPORT_LOCK = threading.Lock()
 _LOCK = threading.Lock()
 _PDF_LOCK = threading.Lock()
 _DOC_CACHE = {}       # key -> (mtime, page_count, [{"index", "width", "height"}])
 _PNG_CACHE = {}       # (key, mtime, page_idx, dpi) -> bytes
 _BUILD_CACHE = {}     # (key, mtime_ms) -> hydrated build dict
 _DIFF_CACHE = {}      # (key, old_mtime_ms, new_mtime_ms) -> list of char opcodes
-_REANCHOR_CACHE = {}  # (comment_id, cur_mtime_ms) -> resolved anchor dict
+_REANCHOR_CACHE = {}  # (key, comment_id, cur_mtime_ms) -> resolved anchor dict
 
 
 def _mtime_ms(mtime) -> int:
@@ -644,7 +648,9 @@ def render_page_png(doc_key: str, page_num: int, dpi: int = 168) -> tuple[bytes,
     with _PDF_LOCK, fitz.open(p) as doc:
         if page_num < 1 or page_num > len(doc):
             raise IndexError("page out of range")
-        pix = doc[page_num - 1].get_pixmap(dpi=dpi, alpha=False)
+        page = doc[page_num - 1]
+        hide_review_annotations(page)
+        pix = page.get_pixmap(dpi=dpi, alpha=False)
         data = pix.tobytes("png")
     if len(_PNG_CACHE) > 96:
         _PNG_CACHE.clear()
@@ -689,6 +695,7 @@ def save_context_snap(cid: str, doc_key: str, page_num: int, x: float, y: float,
                 mid = 0.5 * (cx0 + cx1)
                 cx0 = max(0.0, mid - pw * 0.21)
                 cx1 = min(pw, cx0 + pw * 0.42)
+            hide_review_annotations(page)
             pix = page.get_pixmap(dpi=150, clip=fitz.Rect(cx0, cy0, cx1, cy1), alpha=False)
             (review_dir(doc_key) / "snaps").mkdir(parents=True, exist_ok=True)
             (review_dir(doc_key) / "snaps" / f"{cid}.png").write_bytes(pix.tobytes("png"))
@@ -715,15 +722,15 @@ def resolve_anchor(comment: dict) -> dict:
     has_snap = (review_dir(doc_key) / "snaps" / f"{comment['id']}.png").exists()
 
     # Exact same build -> exact stored coordinates
-    if c_mtime is not None and abs(float(c_mtime) - float(cur_mtime)) < 1e-3:
+    if comment.get("unplaced") or (c_mtime is not None and abs(float(c_mtime) - float(cur_mtime)) < 1e-3):
         return {
-            **comment, "anchor_status": "current", "has_snap": has_snap,
+            **comment, "anchor_status": "stale" if comment.get("unplaced") else "current", "has_snap": has_snap,
             "disp_page": comment["page"], "disp_x": comment["x"], "disp_y": comment["y"],
             "disp_w": comment.get("w", 0.0), "disp_h": comment.get("h", 0.0),
             "disp_rects": comment.get("selection_rects", []), "new_quote": "",
         }
 
-    ck = (comment["id"], cur_ms)
+    ck = (doc_key, comment["id"], cur_ms)
     if ck in _REANCHOR_CACHE:
         return {**comment, **_REANCHOR_CACHE[ck], "has_snap": has_snap}
 
@@ -755,10 +762,141 @@ def resolve_anchor(comment: dict) -> dict:
     return {**comment, **found, "has_snap": has_snap}
 
 
+# Keep each thread with its standard PDF annotation. The custom key preserves
+# reply boundaries and normalized coordinates when reopening in Paper Review.
+_REVIEW_KEY = "PaperReviewV1"
+_NO_THREADS = {}
+
+
+def review_annotations(page):
+    for xref, kind, _ in page.annot_xrefs():
+        if kind not in (fitz.PDF_ANNOT_TEXT, fitz.PDF_ANNOT_HIGHLIGHT, fitz.PDF_ANNOT_SQUARE):
+            continue
+        field, raw = page.parent.xref_get_key(xref, _REVIEW_KEY)
+        if field == "string":
+            yield xref, raw
+
+
+def hide_review_annotations(page):
+    # Only modify the in-memory page. The browser draws interactive overlays.
+    for xref, _ in list(review_annotations(page)):
+        page.delete_annot(page.load_annot(xref))
+
+
+def read_thread(raw, doc_key, page_number, mtime):
+    data = json.loads(raw)
+
+    def box(values):
+        x, y, w, h = map(float, values)
+        if not all(0 <= v <= 1 for v in (x, y, w, h)):
+            raise ValueError("Invalid annotation coordinates")
+        return [x, y, min(w, 1-x), min(h, 1-y)]
+
+    def message(item):
+        return {"text": str(item["text"]), "created_at": str(item.get("created_at", "")),
+                "edited_at": str(item.get("edited_at", ""))}
+
+    x, y, w, h = box(data["box"])
+    return {
+        "doc": doc_key, "pdf_mtime": mtime, "page": page_number,
+        "id": uuid.uuid4().hex[:10], "number": int(data["number"]),
+        "x": x, "y": y, "w": w, "h": h,
+        "selection_rects": [box(r) for r in data["rects"]],
+        "quote": str(data["quote"]), "resolved": bool(data["resolved"]),
+        "unplaced": bool(data.get("unplaced")), **message(data),
+        "replies": [dict(message(r), id=uuid.uuid4().hex[:8]) for r in data["replies"]],
+    }
+
+
+def import_threads(doc_key):
+    """Only seed a new local review. An existing sidecar always takes precedence."""
+    path = get_pdf_path(doc_key)
+    mtime = path.stat().st_mtime
+    if _NO_THREADS.get(doc_key) == mtime:
+        return []
+    comments = []
+    with _PDF_LOCK, fitz.open(path) as doc:
+        for page in doc:
+            for _, raw in review_annotations(page):
+                comments.append(read_thread(raw, doc_key, page.number + 1, mtime))
+    if not comments:
+        _NO_THREADS[doc_key] = mtime
+        return []
+    comments.sort(key=lambda c: c["number"])
+    save_comments(doc_key, comments)
+    return comments
+
+
+def write_thread(doc, c):
+    # Never position a stale comment on an unrelated passage.
+    missing = c["anchor_status"] in ("deleted", "stale") or not 1 <= c["disp_page"] <= len(doc)
+    page = doc[min(len(doc), max(1, c["disp_page"])) - 1]
+    width, height = page.rect.width, page.rect.height
+    x, y, w, h = (c["disp_" + k] for k in ("x", "y", "w", "h"))
+    rects = c["disp_rects"] if c.get("selection_rects") else []
+
+    def pdf_rect(left, top, dx, dy):
+        rect = fitz.Rect(left*width, top*height, (left+dx)*width, (top+dy)*height)
+        return (rect & page.rect) * page.derotation_matrix
+
+    if missing:
+        x, y, w, h, rects = .03, .03, 0, 0, []
+    if rects:
+        annot = page.add_highlight_annot([pdf_rect(*r) for r in rects])
+    elif w >= .008 or h >= .008:
+        annot = page.add_rect_annot(pdf_rect(x, y, max(.002, w), max(.002, h)))
+        annot.set_border(width=1.5)
+    else:
+        point = fitz.Point(x*width, y*height) * page.derotation_matrix
+        bounds = page.rect * page.derotation_matrix
+        origin = (max(0, min(point.x-9, bounds.width-20)), max(0, min(point.y-9, bounds.height-20)))
+        annot = page.add_text_annot(origin, "", icon="Comment")
+
+    def message(item):
+        return {key: item.get(key, "") for key in ("text", "created_at", "edited_at")}
+
+    thread = {
+        **message(c), "number": c["number"], "resolved": c["resolved"],
+        "quote": c.get("quote", ""), "box": [x, y, w, h], "rects": rects,
+        "unplaced": missing, "replies": [message(r) for r in c.get("replies", [])],
+    }
+    status = "解決済み" if c["resolved"] else "未解決"
+    body = [c["text"]]
+    if missing:
+        body.insert(0, "改訂前の指摘（位置不明）")
+    if thread["quote"]:
+        body.append("引用　" + thread["quote"])
+    body.extend("返信　" + r["text"] for r in thread["replies"])
+    annot.set_info(title=f"Paper Review #{c['number']}", subject=status, content="\n\n".join(body))
+    annot.set_colors(stroke=(.19, .78, .53) if c["resolved"] else (1, .75, .12))
+    annot.update()
+    doc.xref_set_key(annot.xref, _REVIEW_KEY, fitz.get_pdf_str(json.dumps(thread, separators=(",", ":"))))
+
+
+def export_review(doc_key, selection, mtime):
+    path = get_pdf_path(doc_key)
+    with _LOCK:
+        comments = load_comments(doc_key)
+    if selection == "open":
+        comments = [c for c in comments if not c["resolved"]]
+    if not comments or selection not in ("open", "all"):
+        raise ValueError("No comments to share")
+    resolved = [resolve_anchor(c) for c in comments]
+    with _PDF_LOCK, fitz.open(path) as doc:
+        for page in doc:
+            hide_review_annotations(page)
+        for comment in resolved:
+            write_thread(doc, comment)
+        output = doc.tobytes(garbage=4, deflate=True)
+    if path.stat().st_mtime != mtime:
+        raise ValueError("PDF changed")
+    return output
+
+
 def load_comments(doc_key: str) -> list[dict]:
     path = review_dir(doc_key) / "review_comments.json"
     if not path.exists():
-        return []
+        return import_threads(doc_key)
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, list):
         raise ValueError("Invalid comment file")
@@ -847,10 +985,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     padding: 0 16px; gap: 12px; z-index: 30;
   }
   .topbar-left, .topbar-center, .topbar-right { display: flex; align-items: center; gap: 8px; }
-  .doc-badge {
-    width: 24px; height: 24px; border-radius: 5px; background: var(--blue); color: #fff;
-    display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700;
-  }
   select.doc-select {
     font: inherit; font-weight: 600; color: var(--ink); background: var(--surface-subtle);
     border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; cursor: pointer;
@@ -1036,22 +1170,60 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   .doc-select { max-width: min(25vw, 320px); }
   .page-wrap { margin-inline: auto; }
-  @media (max-width: 1220px) { .hint-chip, .divider { display: none; } }
   @media (max-width: 900px) {
     .workspace { flex-direction: column; }
     .sidebar { width: 100%; flex: 0 0 42vh; border-left: none; border-top: 1px solid var(--border); }
     .hint-chip { display: none; }
   }
   @media (max-width: 760px) {
-    .topbar { flex-wrap: wrap; height: auto; flex-basis: auto; padding: 7px 10px; gap: 6px; }
-    .topbar-left { width: 100%; }
-    .doc-select { max-width: calc(100vw - 160px); }
-    .page-pill { margin-left: auto; }
     .topbar-center, .topbar-right { gap: 4px; }
     .topbar .btn { padding: 4px 6px; font-size: 12px; }
     .pdf-pane { padding: 30px 10px 70px; }
     .composer-pop { width: min(320px, 95%) !important; left: 2.5% !important; right: auto !important; }
     #zoomFit { display: none; }
+  }
+  [hidden] { display: none !important; }
+  button:disabled { opacity: .5; cursor: default; }
+  dialog { border: 1px solid var(--border); width: min(420px, 92vw); border-radius: 12px;
+    padding: 22px; color: var(--ink); background: white; box-shadow: var(--shadow-pop); }
+  dialog::backdrop { background: rgb(27 26 25 / 32%); }
+  dialog h2 { margin: 0 0 14px; font-size: 17px; }
+  dialog p, #sourceInfo { color: var(--muted); font-size: 13px; line-height: 1.65; }
+  dialog textarea { width: 100%; min-height: 110px; resize: vertical; padding: 10px; font: inherit;
+    border: 1px solid var(--border); border-radius: 6px; outline-color: var(--blue); }
+  dialog .filename { overflow-wrap: anywhere; margin-bottom: 14px; }
+  dialog a { color: var(--blue); }
+  .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+  .dialog-actions .btn { padding: 6px 14px; }
+  .form-error { color: var(--danger); overflow-wrap: anywhere; }
+  .field { display: block; font-weight: 600; margin: 16px 0; }
+  .field input { width: 100%; margin-top: 6px; font: inherit; font-weight: 400; }
+  input::file-selector-button { padding: 6px 10px; border: 1px solid var(--border);
+    border-radius: 5px; background: var(--surface-subtle); cursor: pointer; margin-right: 10px; }
+  .choice { display: flex; gap: 6px; align-items: center; padding: 7px 0; cursor: pointer; }
+  .choice span { margin-left: auto; color: var(--muted); }
+  .reply-time { display: flex; align-items: center; justify-content: space-between; }
+  .topbar .btn { white-space: nowrap; }
+  #openFile { color: var(--blue); font-weight: 600; }
+  .welcome { margin: auto; text-align: center; }
+  .welcome h1 { font-size: 20px; margin: 0 0 14px; }
+  .welcome p { font-size: 13px; color: var(--muted); }
+  @media (max-width: 1440px) { .hint-chip, .divider { display: none; } }
+  @media (max-width: 1050px) { .topbar .btn { padding: 4px 6px; } #zoomFit { display:none; } }
+  @media (max-width: 940px) {
+    .topbar { flex-wrap: wrap; height: auto; flex-basis: auto; padding: 7px 10px; gap: 6px; }
+    .topbar-left { width: 100%; }
+    .page-pill { margin-left: auto; }
+    .doc-select { flex: 1; min-width: 0; max-width: none; }
+  }
+  @media (max-width: 520px) {
+    .topbar-left, .topbar-right, .topbar-center { gap: 4px; }
+    .topbar .btn { font-size: 11.5px; padding: 5px; }
+    .topbar .btn-icon { width: 24px; }
+    .zoom-label { min-width: 33px; font-size: 11px; }
+    .page-pill { padding: 0; }
+    #copyMd { font-size: 0; gap: 0; }
+    #copyMd::after { content:"コピー"; font-size: 11.5px; }
   }
 </style>
 </head>
@@ -1059,10 +1231,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="app">
   <header class="topbar">
     <div class="topbar-left">
-      <span class="doc-badge">PDF</span>
+      <button id="openFile" class="btn">開く</button>
       <select id="docSelect" class="doc-select" aria-label="PDF 切替">
         <!-- documents -->
       </select>
+      <button id="sourceBtn" class="btn">元ファイル</button>
       <span class="page-pill">
         <input id="pageInput" class="page-input" type="number" min="1" value="1" />
         <span>/ <span id="pageTotal">-</span></span>
@@ -1080,7 +1253,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="topbar-right">
       <button id="reloadPdf" class="btn" title="PDF 再読み込み">PDF 更新</button>
-      <button id="copyMd" class="btn btn-primary">未解決をコピー</button>
+      <button id="copyMd" class="btn" title="未解決をコピー">未解決をコピー</button>
+      <button id="sharePdf" class="btn btn-primary" disabled>共有用PDF</button>
     </div>
   </header>
 
@@ -1106,6 +1280,49 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </aside>
   </div>
 </div>
+<dialog id="editDialog" aria-labelledby="editTitle">
+  <form id="editForm">
+    <h2 id="editTitle">コメントを編集</h2>
+    <textarea id="editText" rows="5" required aria-label="編集内容"></textarea>
+    <div class="form-error" role="alert"></div>
+    <div class="dialog-actions">
+      <button type="button" class="btn" data-close>キャンセル</button>
+      <button class="btn btn-primary" type="submit">保存</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="shareDialog" aria-labelledby="shareTitle">
+  <form id="shareForm">
+    <h2 id="shareTitle">注釈付きPDFを保存</h2>
+    <div id="shareName" class="filename"></div>
+    <label class="choice"><input type="radio" name="scope" value="all" checked> すべてのコメント <span id="shareAll"></span></label>
+    <label class="choice"><input type="radio" name="scope" value="open"> 未解決のみ <span id="shareOpen"></span></label>
+    <p>PDFに指摘・引用・返信を付けて保存します。登録した元ファイルや過去の切り抜き画像は含みません。</p>
+    <div class="form-error" role="alert"></div>
+    <div class="dialog-actions">
+      <button type="button" class="btn" data-close>キャンセル</button>
+      <button class="btn btn-primary" type="submit">PDFを保存</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="importDialog" aria-labelledby="importTitle">
+  <form id="importForm">
+    <h2 id="importTitle">原稿を開く</h2>
+    <label id="documentField" class="field">PDF・TeX・PPTX
+      <input type="file" name="document" accept=".pdf,.tex,.pptx" required>
+    </label>
+    <div id="sourceInfo" hidden>登録済みの元ファイル<br><a id="sourceLink" class="filename" download></a></div>
+    <label id="sourceField" class="field"><span id="sourceLabel">元ファイル（任意）</span>
+      <input type="file" name="source" accept=".tex,.pptx">
+    </label>
+    <p id="importHint"></p>
+    <div class="form-error" role="alert"></div>
+    <div class="dialog-actions">
+      <button type="button" class="btn" data-close>閉じる</button>
+      <button class="btn btn-primary" type="submit" id="importSubmit">開く</button>
+    </div>
+  </form>
+</dialog>
 <div id="toast" class="toast"></div>
 
 <script>
@@ -1129,6 +1346,144 @@ const pageTotal = document.getElementById("pageTotal");
 const zoomLabel = document.getElementById("zoomLabel");
 const docSelect = document.getElementById("docSelect");
 const toastEl = document.getElementById("toast");
+
+const byId = id => document.getElementById(id);
+const editDialog = byId("editDialog"), shareDialog = byId("shareDialog"), importDialog = byId("importDialog");
+document.querySelectorAll("[data-close]").forEach(btn => btn.onclick = () => btn.closest("dialog").close());
+
+function setupDialog(dialog, submit) {
+  const form = dialog.querySelector("form");
+  const save = form.querySelector('[type="submit"]');
+  const error = form.querySelector(".form-error");
+  error.textContent = "";
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (save.disabled) return;
+    error.textContent = "";
+    const caption = save.textContent;
+    save.disabled = true;
+    save.textContent = "処理中…";
+    form.querySelector("[data-close]").disabled = true;
+    dialog.oncancel = event => event.preventDefault();
+    try {
+      await submit(form);
+      dialog.close();
+    } catch (err) {
+      error.textContent = err.message;
+    } finally {
+      dialog.oncancel = null;
+      form.querySelector("[data-close]").disabled = false;
+      save.disabled = false;
+      save.textContent = caption;
+    }
+  };
+  dialog.showModal();
+}
+
+function editMessage(comment, reply) {
+  const item = reply || comment;
+  const area = byId("editText");
+  byId("editTitle").textContent = `#${comment.number} ${reply ? "返信" : "コメント"}を編集`;
+  area.value = item.text;
+  setupDialog(editDialog, async () => {
+    const text = area.value.trim();
+    if (!text) throw new Error("本文を入力してください。");
+    if (text === item.text) return;
+    let updated;
+    try {
+      updated = await api(`/api/comments/${comment.id}`, {
+        method:"PATCH", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({text, original:item.text, reply_id:reply?.id}),
+      });
+    } catch (e) {
+      throw new Error(e.status === 409 ? "別の画面で変更されました。入力をコピーしてから再読み込みしてください。" : "変更を保存できませんでした。");
+    }
+    replaceComment(updated);
+    scrollCardIntoView(comment.id);
+    showToast("変更を保存しました");
+  });
+  area.focus();
+  area.setSelectionRange(area.value.length, area.value.length);
+  area.onkeydown = event => {
+    if (!event.isComposing && (event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      area.form.requestSubmit();
+    }
+  };
+}
+
+byId("sharePdf").onclick = () => {
+  const items = docComments();
+  const count = items.filter(c=>!c.resolved).length;
+  byId("shareName").textContent = state.doc;
+  byId("shareAll").textContent = items.length + "件";
+  byId("shareOpen").textContent = count + "件";
+  const scope = byId("shareForm").elements.scope;
+  scope[1].disabled = count === 0;
+  scope.value = "all";
+  setupDialog(shareDialog, async () => {
+    const res = await fetch("/api/share?doc="+encodeURIComponent(state.doc), {
+      method:"POST", headers:{"X-Paper-Review":"1","Content-Type":"application/json"},
+      body: JSON.stringify({scope:scope.value,mtime:state.mtime}),
+    });
+    if (!res.ok) throw new Error("保存できませんでした。PDFを更新してもう一度お試しください。");
+    const url = URL.createObjectURL(await res.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    const stamp = new Date().toISOString().replace(/[-:.TZ]/g,"").slice(0,14);
+    link.download = state.doc.replace(/(-review-\d{14})?\.pdf$/i,"") + "-review-" + stamp + ".pdf";
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),60000);
+  });
+};
+
+function openFileDialog(attach) {
+  const form = byId("importForm");
+  form.reset();
+  const file = form.elements.namedItem("document"), source = form.elements.namedItem("source");
+  byId("importTitle").textContent = attach ? "元ファイル" : "原稿を開く";
+  byId("documentField").hidden = file.disabled = attach;
+  byId("sourceInfo").hidden = !(attach && state.source);
+  byId("sourceLink").textContent = state.source || "";
+  byId("sourceLink").href = "/api/source?doc="+encodeURIComponent(state.doc);
+  byId("sourceLabel").textContent = attach ? (state.source ? "元ファイルを変更" : "元ファイルを指定") : "元ファイル（TeX・PPTX、任意）";
+  const refresh = () => {
+    const name = file.files[0]?.name || "";
+    const isPdf = /\.pdf$/i.test(name);
+    byId("sourceField").hidden = source.disabled = !attach && !isPdf;
+    source.required = attach;
+    byId("importSubmit").disabled = attach ? !source.files.length : !name;
+    byId("importSubmit").textContent = attach ? "登録" : "開く";
+    byId("importHint").textContent = attach || isPdf
+      ? "元ファイルのコピーをこのPCに保存します。共有用PDFには含めません。"
+      : /\.tex$/i.test(name) ? "信頼できるTeXだけを選んでください。単一ファイルをローカルでコンパイルします。"
+      : /\.pptx$/i.test(name) ? "LibreOfficeでPDFに変換します。"
+      : "選んだ原稿はこのPCにコピーされます。";
+  };
+  source.onchange = file.onchange = refresh;
+  refresh();
+  setupDialog(importDialog, async () => {
+    const res = await fetch(attach ? "/api/source?doc="+encodeURIComponent(state.doc) : "/api/import", {
+      method:"POST",headers:{"X-Paper-Review":"1"},body:new FormData(form),
+    });
+    const result = await res.json();
+    if (!res.ok) throw new Error(result.error);
+    if (attach) {
+      setSource(source.files[0].name);
+      showToast("元ファイルを登録しました");
+    } else {
+      sessionStorage.setItem("selectedPDF",result.doc);
+      location.reload();
+    }
+  });
+}
+function setSource(name) {
+  state.source = name;
+  byId("sourceBtn").textContent = name ? name.split(".").pop().toUpperCase() + " 原稿" : "元ファイル";
+  byId("sourceBtn").title = name || "元ファイルを指定";
+}
+byId("openFile").onclick = () => openFileDialog(false);
+byId("sourceBtn").onclick = () => openFileDialog(true);
 
 let toastTimer = null;
 function showToast(msg) {
@@ -1157,6 +1512,7 @@ function basePageWidth() {
 
 async function loadDocument(forceReload = false) {
   const meta = await api(`/api/doc?doc=${encodeURIComponent(state.doc)}`);
+  setSource(meta.source);
   state.mtime = meta.mtime;
   state.pages = meta.pages;
   pageTotal.textContent = String(meta.pages.length);
@@ -1515,6 +1871,7 @@ function renderOverlays() {
 function renderSidebar() {
   const all = docComments();
   const openItems = all.filter((c) => !c.resolved);
+  byId("sharePdf").disabled = !all.length;
   const openCnt = openItems.length;
   const resCnt = all.length - openCnt;
   document.getElementById("cntOpen").textContent = String(openCnt);
@@ -1600,7 +1957,7 @@ function renderSidebar() {
       : "";
 
     const repliesHtml = (c.replies || []).map((r) => `
-      <div class="reply-item"><div class="reply-time">${escapeHtml((r.created_at || "").slice(5, 16).replace("T", " "))}</div>${escapeHtml(r.text)}</div>
+      <div class="reply-item"><div class="reply-time">${escapeHtml((r.created_at || "").slice(5, 16).replace("T", " "))}${r.edited_at ? " 編集済み" : ""}<button type="button" class="mini-btn" data-act="edit-reply">編集</button></div><span class="reply-body">${escapeHtml(r.text)}</span></div>
     `).join("");
 
     card.innerHTML = `
@@ -1609,9 +1966,10 @@ function renderSidebar() {
           <span class="num-dot">#${c.number}</span>
           <span class="page-tag">p.${c.disp_page || c.page}</span>
           ${statusBadge}
-          <span>${escapeHtml((c.created_at || "").slice(5, 16).replace("T", " "))}</span>
+          <span>${escapeHtml((c.created_at || "").slice(5, 16).replace("T", " "))}${c.edited_at ? " 編集済み" : ""}</span>
         </div>
         <div class="card-actions">
+          <button type="button" class="mini-btn" data-act="edit">編集</button>
           <button type="button" class="mini-btn ${c.resolved ? "resolve-on" : ""}" data-act="toggle">
             ${c.resolved ? "解決済" : "解決"}
           </button>
@@ -1632,6 +1990,10 @@ function renderSidebar() {
     card.addEventListener("click", (e) => {
       if (e.target.closest("button") || e.target.closest("input")) return;
       selectComment(c.id, true);
+    });
+    card.querySelector('[data-act="edit"]').onclick = () => editMessage(c);
+    card.querySelectorAll('[data-act="edit-reply"]').forEach((btn, i) => {
+      btn.onclick = () => editMessage(c, c.replies[i]);
     });
     card.querySelector('[data-act="toggle"]').onclick = async () => {
       const updated = await api(`/api/comments/${c.id}`, {
@@ -1752,9 +2114,11 @@ document.getElementById("copyMd").onclick = async () => {
 };
 
 setInterval(async () => {
+  if (!state.doc || document.querySelector("dialog[open]")) return;
   try {
     const meta = await api(`/api/doc?doc=${encodeURIComponent(state.doc)}`);
-    if (state.draft || document.querySelector(".reply-form input:focus")) return;
+    if (state.draft || document.querySelector(".reply-form input:focus,dialog[open]")) return;
+    if (meta.source !== state.source) setSource(meta.source);
     if (meta.mtime && meta.mtime !== state.mtime) {
       state.mtime = meta.mtime;
       state.pages = meta.pages;
@@ -1772,7 +2136,12 @@ if ([...docSelect.options].some(o => o.value === previous)) {
   state.doc = docSelect.value = previous;
 }
 window.addEventListener("unhandledrejection", () => showToast("処理に失敗しました。起動した端末を確認してください。"));
-loadDocument(false).catch(() => {
+if (!state.doc) {
+  document.querySelector(".sidebar").hidden = true;
+  document.querySelectorAll(".topbar-right,.topbar-center,.topbar-left > :not(#openFile)").forEach(el=>el.hidden=true);
+  pdfPane.innerHTML = '<div class="welcome"><h1>Paper Review</h1><button class="btn btn-primary" id="firstOpen">原稿を開く</button><p>PDF・TeX・PPTX</p></div>';
+  byId("firstOpen").onclick = () => openFileDialog(false);
+} else loadDocument(false).catch(() => {
   pdfPane.textContent = "PDFまたはコメントを読み込めません。ファイルを確認して再読み込みしてください。";
 });
 </script>
@@ -1812,7 +2181,10 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.FORBIDDEN)
             return False
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        self.doc_key = query.get("doc", [next(iter(AVAILABLE_PDFS))])[0]
+        route = urllib.parse.urlparse(self.path).path
+        self.doc_key = query.get("doc", [next(iter(AVAILABLE_PDFS), "")])[0]
+        if route in ("/", "/index.html", "/api/import"):
+            return True
         if self.doc_key not in AVAILABLE_PDFS:
             self.send_error(HTTPStatus.NOT_FOUND)
             return False
@@ -1836,10 +2208,28 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
             return
 
+        if path == "/api/source":
+            source = inputs.source_path(get_pdf_path(doc_key))
+            if not source:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            data = source.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/octet-stream")
+            name = urllib.parse.quote(source.name)
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{name}")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
         if path == "/api/doc":
             try:
                 mtime, n_pages, pages = get_doc_meta(doc_key)
-                self._send_json({"doc": doc_key, "mtime": mtime, "page_count": n_pages, "pages": pages})
+                source = inputs.source_path(get_pdf_path(doc_key))
+                self._send_json({"doc": doc_key, "mtime": mtime, "page_count": n_pages, "pages": pages,
+                                 "source": source.name if source else None})
             except Exception as e:
                 self._send_json({"error": str(e)}, HTTPStatus.NOT_FOUND)
             return
@@ -1911,6 +2301,45 @@ class ReviewHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         doc_key = self.doc_key
+
+        if path in ("/api/import", "/api/source"):
+            try:
+                files = inputs.read_upload(self)
+                with _IMPORT_LOCK:
+                    if path == "/api/source":
+                        if "source" not in files:
+                            raise ValueError("元ファイルを選択してください。")
+                        inputs.attach_source(get_pdf_path(doc_key), *files["source"])
+                    else:
+                        pdf = inputs.import_file(files, AVAILABLE_PDFS)
+                        with _PDF_LOCK, fitz.open(pdf) as doc:
+                            if not doc.is_pdf or doc.needs_pass or not len(doc):
+                                raise ValueError("パスワードのないPDFを選択してください。")
+                        (pdf.parent / "ready").touch()
+                        doc_key = pdf.name
+                        AVAILABLE_PDFS[doc_key] = pdf
+                self._send_json({"doc": doc_key})
+            except subprocess.TimeoutExpired:
+                self._send_json({"error": "変換がタイムアウトしました。PDFと元ファイルの組で開いてください。"}, 408)
+            except (OSError, RuntimeError, ValueError) as exc:
+                self._send_json({"error": str(exc)}, 400)
+            return
+
+        if path == "/api/share":
+            payload = self._read_json()
+            try:
+                pdf = export_review(doc_key, payload["scope"], payload["mtime"])
+            except (ValueError, KeyError, OSError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", 'attachment; filename="review.pdf"')
+            self.send_header("Content-Length", str(len(pdf)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(pdf)
+            return
 
         if path == "/api/comments/resolve-all":
             with _LOCK:
@@ -2027,7 +2456,21 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 if "resolved" in payload:
                     target["resolved"] = bool(payload["resolved"])
                 if "text" in payload:
-                    target["text"] = str(payload["text"])
+                    item = target
+                    if "reply_id" in payload:
+                        item = next((r for r in target["replies"] if r["id"] == payload["reply_id"]), None)
+                    if item is None:
+                        self._send_json({"error": "Reply not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    text = payload["text"]
+                    if not isinstance(text, str) or not text.strip():
+                        self._send_json({"error": "Empty comment"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    if "original" in payload and item["text"] != payload["original"]:
+                        self._send_json({"error": "Comment changed"}, HTTPStatus.CONFLICT)
+                        return
+                    item["text"] = text.strip()
+                    item["edited_at"] = datetime.now().isoformat(timespec="seconds")
                 save_comments(doc_key, comments)
             self._send_json(resolve_anchor(target))
             return
@@ -2053,20 +2496,35 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
 def main():
     ap = argparse.ArgumentParser(description="PDFをブラウザでレビューします。")
-    ap.add_argument("pdf", nargs="*", type=Path, help="省略時は作業フォルダ内のPDFを開きます")
+    ap.add_argument("files", nargs="*", type=Path, help="PDF、TeX、PPTXを開きます")
+    ap.add_argument("--source", type=Path, help="指定したPDFに対応するTeXまたはPPTX")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "0")))
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args()
-    files = args.pdf or sorted(p for p in Path.cwd().iterdir()
-                               if p.is_file() and p.suffix.lower() == ".pdf" and not p.name.startswith("."))
-    if not files:
-        ap.error("このフォルダにPDFを置くか、引数にPDFのパスを指定してください。")
+    if args.source and (len(args.files) != 1 or args.files[0].suffix.lower() != ".pdf"
+                        or not args.source.is_file() or args.source.suffix.lower() not in inputs.SOURCE_TYPES):
+        ap.error("--source はPDF 1件と、その元のTeXまたはPPTXを指定してください。")
+    files = args.files or sorted(p for p in Path.cwd().iterdir()
+                                 if p.is_file() and p.suffix.lower() == ".pdf" and not p.name.startswith("."))
     for path in files:
-        if not path.is_file() or path.suffix.lower() != ".pdf":
-            ap.error(f"PDFが見つかりません。{path}")
+        if not path.is_file() or path.suffix.lower() not in inputs.INPUT_TYPES:
+            ap.error(f"PDF、TeX、PPTXを指定してください。{path}")
+        source = args.source
+        if path.suffix.lower() in inputs.SOURCE_TYPES:
+            source = path
+            path = path.parent / (path.name + ".review") / (path.name + ".pdf")
+            try:
+                inputs.convert(source, path)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                ap.error(str(exc))
         if path.name in AVAILABLE_PDFS:
             ap.error(f"同じ名前のPDFがあります。{path.name}")
+        if source:
+            inputs.attach_source(path, source.name, source.read_bytes())
         AVAILABLE_PDFS[path.name] = path.absolute()
+    if not args.files:
+        for pdf in inputs.saved_pdfs():
+            AVAILABLE_PDFS.setdefault(pdf.name, pdf)
     with ThreadingHTTPServer(("127.0.0.1", args.port), ReviewHandler) as server:
         url = f"http://127.0.0.1:{server.server_port}/"
         print(f"Paper Review  {url}  (Ctrl+C で終了)", flush=True)
