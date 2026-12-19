@@ -1,0 +1,9 @@
+*.[pP][dD][fF]
+*.review/
+review_comments.*
+review_builds/
+review_snaps/
+.venv/
+__pycache__/
+.DS_Store
+.env*

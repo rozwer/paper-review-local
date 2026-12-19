@@ -1,0 +1,1944 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pymupdf>=1.26,<2"]
+# ///
+"""Local PDF comments with text anchors that follow manuscript revisions."""
+import argparse
+import difflib
+import gzip
+import html
+import json
+import os
+import threading
+import urllib.parse
+import uuid
+import webbrowser
+from datetime import datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pymupdf as fitz
+
+AVAILABLE_PDFS: dict[str, Path] = {}
+
+
+def review_dir(doc_key: str) -> Path:
+    pdf = AVAILABLE_PDFS[doc_key]
+    return pdf.with_name(pdf.name + ".review")
+
+
+_LOCK = threading.Lock()
+_PDF_LOCK = threading.Lock()
+_DOC_CACHE = {}       # key -> (mtime, page_count, [{"index", "width", "height"}])
+_PNG_CACHE = {}       # (key, mtime, page_idx, dpi) -> bytes
+_BUILD_CACHE = {}     # (key, mtime_ms) -> hydrated build dict
+_DIFF_CACHE = {}      # (key, old_mtime_ms, new_mtime_ms) -> list of char opcodes
+_REANCHOR_CACHE = {}  # (comment_id, cur_mtime_ms) -> resolved anchor dict
+
+
+def _mtime_ms(mtime) -> int:
+    return int(round(float(mtime) * 1000))
+
+
+def _hydrate_build(doc_key: str, mtime_ms: int, lines: list[dict]) -> dict:
+    """Build fast in-memory flat character arrays from line records."""
+    full_chars = []
+    char_meta = []  # (page, x0, y0, x1, y1, line_idx)
+    line_offsets = [0]
+    page_char_ranges = {}  # page -> [start, end]
+    for li, ln in enumerate(lines):
+        p = int(ln["p"])
+        t = ln["t"]
+        cboxes = ln["c"]
+        s0 = len(full_chars)
+        for ch, cb in zip(t, cboxes):
+            full_chars.append(ch)
+            char_meta.append((p, cb[0], cb[1], cb[2], cb[3], li))
+        s1 = len(full_chars)
+        line_offsets.append(s1)
+        if s1 > s0:
+            if p not in page_char_ranges:
+                page_char_ranges[p] = [s0, s1]
+            else:
+                page_char_ranges[p][1] = s1
+    return {
+        "doc": doc_key,
+        "mtime_ms": mtime_ms,
+        "lines": lines,
+        "full_text": "".join(full_chars),
+        "char_meta": char_meta,
+        "line_offsets": line_offsets,
+        "page_char_ranges": page_char_ranges,
+    }
+
+
+def _extract_pdf_lines(pdf_path: Path) -> list[dict]:
+    """Extract reading-order lines & per-character normalized bboxes (2-column IEEE aware)."""
+    lines_out = []
+    with _PDF_LOCK, fitz.open(pdf_path) as doc:
+        for pno, page in enumerate(doc, 1):
+            pw, ph = float(page.rect.width), float(page.rect.height)
+            d = page.get_text("rawdict")
+            raw_lines = []
+            for b in d.get("blocks", []):
+                if b.get("type") != 0:
+                    continue
+                for ln in b.get("lines", []):
+                    chars, cboxes = [], []
+                    for sp in ln.get("spans", []):
+                        for ch in sp.get("chars", []):
+                            c = ch.get("c", "")
+                            if c and not c.isspace():
+                                x0, y0, x1, y1 = ch["bbox"]
+                                chars.append(c)
+                                cboxes.append([
+                                    round(max(0.0, x0 / pw), 4),
+                                    round(max(0.0, y0 / ph), 4),
+                                    round(min(1.0, x1 / pw), 4),
+                                    round(min(1.0, y1 / ph), 4),
+                                ])
+                    if chars:
+                        bx0 = min(r[0] for r in cboxes)
+                        by0 = min(r[1] for r in cboxes)
+                        bx1 = max(r[2] for r in cboxes)
+                        by1 = max(r[3] for r in cboxes)
+                        raw_lines.append({"p": pno, "t": "".join(chars), "b": [bx0, by0, bx1, by1], "c": cboxes})
+
+            right_ys = [(r["b"][1], r["b"][3]) for r in raw_lines if r["b"][0] >= 0.48]
+
+            def has_overlap(y0, y1, ys):
+                return any(not (y1 < a or y0 > b) for a, b in ys)
+
+            for r in raw_lines:
+                bx0, by0, bx1, by1 = r["b"]
+                if bx0 < 0.45 and bx1 > 0.55:
+                    r["kind"] = "full"
+                elif bx1 <= 0.53:
+                    r["kind"] = "left" if (has_overlap(by0, by1, right_ys) or by0 > 0.28) else "full"
+                elif bx0 >= 0.47:
+                    r["kind"] = "right"
+                else:
+                    r["kind"] = "full"
+
+            raw_lines.sort(key=lambda r: (r["b"][1], r["b"][0]))
+            ordered, band = [], []
+
+            def flush_band():
+                if not band:
+                    return
+                left = sorted([r for r in band if r["kind"] == "left"], key=lambda r: (round(r["b"][1], 3), r["b"][0]))
+                right = sorted([r for r in band if r["kind"] == "right"], key=lambda r: (round(r["b"][1], 3), r["b"][0]))
+                ordered.extend(left)
+                ordered.extend(right)
+                band.clear()
+
+            for r in raw_lines:
+                if r["kind"] == "full":
+                    flush_band()
+                    ordered.append(r)
+                else:
+                    band.append(r)
+            flush_band()
+            for r in ordered:
+                r.pop("kind", None)
+                lines_out.append(r)
+    return lines_out
+
+
+def get_build_index(doc_key: str, mtime=None):
+    """Load or create a cached reading-order character/bbox index for a specific PDF build."""
+    p = get_pdf_path(doc_key)
+    cur_mtime = p.stat().st_mtime
+    cur_ms = _mtime_ms(cur_mtime)
+    target_ms = cur_ms if mtime is None else _mtime_ms(mtime)
+    ck = (doc_key, target_ms)
+    if ck in _BUILD_CACHE:
+        return _BUILD_CACHE[ck]
+
+    snap_file = review_dir(doc_key) / "builds" / f"{target_ms}.json.gz"
+    if snap_file.exists():
+        try:
+            with gzip.open(snap_file, "rt", encoding="utf-8") as f:
+                data = json.load(f)
+            build = _hydrate_build(doc_key, target_ms, data["lines"])
+            _BUILD_CACHE[ck] = build
+            return build
+        except Exception:
+            pass
+
+    if target_ms != cur_ms:
+        return None
+
+    lines = _extract_pdf_lines(p)
+    try:
+        snap_file.parent.mkdir(parents=True, exist_ok=True)
+        with gzip.open(snap_file, "wt", encoding="utf-8") as f:
+            json.dump({"mtime_ms": target_ms, "lines": lines}, f, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        pass
+    build = _hydrate_build(doc_key, target_ms, lines)
+    _BUILD_CACHE[ck] = build
+    return build
+
+
+def capture_char_anchor(doc_key: str, page_num: int, x: float, y: float, w: float, h: float) -> dict:
+    """Record exact character indices in the current PDF build for diff-based tracking."""
+    try:
+        build = get_build_index(doc_key)
+    except Exception:
+        return {}
+    if not build:
+        return {}
+    pr = build["page_char_ranges"].get(page_num)
+    if not pr:
+        return {}
+    p0, p1 = pr
+    meta = build["char_meta"]
+    is_rect = (w >= 0.008 or h >= 0.008)
+    cx0, cy0 = x + w * 0.5, y + h * 0.5
+
+    if is_rect:
+        rx0, ry0, rx1, ry1 = x - 0.004, y - 0.004, x + w + 0.004, y + h + 0.004
+        hits = []
+        for idx in range(p0, p1):
+            _, bx0, by0, bx1, by1, _ = meta[idx]
+            mx, my = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+            if rx0 <= mx <= rx1 and ry0 <= my <= ry1:
+                hits.append(idx)
+        if hits:
+            s0, s1 = min(hits), max(hits) + 1
+            ft = build["full_text"]
+            return {
+                "anchor_mode": "span",
+                "char_start": s0,
+                "char_end": s1,
+                "context_before": ft[max(0, s0 - 28):s0],
+                "context_after": ft[s1:s1 + 28],
+            }
+
+    # Pin or non-text box (e.g. inside a figure): anchor to nearest text char on the page
+    best_idx, best_dist = None, 1e9
+    for idx in range(p0, p1):
+        _, bx0, by0, bx1, by1, _ = meta[idx]
+        mx, my = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+        dist = ((mx - cx0) ** 2 + (my - cy0) ** 2) ** 0.5
+        if dist < best_dist:
+            best_dist = dist
+            best_idx = idx
+    if best_idx is None:
+        return {}
+    _, bx0, by0, bx1, by1, li = meta[best_idx]
+    ls = build["line_offsets"][li]
+    le = build["line_offsets"][li + 1]
+    s0 = max(ls, best_idx - 3)
+    s1 = min(le, best_idx + 6)
+    ft = build["full_text"]
+    mode = "pin" if best_dist <= 0.055 else "offset"
+    return {
+        "anchor_mode": mode,
+        "char_start": s0,
+        "char_end": s1,
+        "pin_char": best_idx,
+        "pin_dx": round(cx0 - 0.5 * (bx0 + bx1), 4),
+        "pin_dy": round(cy0 - 0.5 * (by0 + by1), 4),
+        "context_before": ft[max(0, s0 - 28):s0],
+        "context_after": ft[s1:s1 + 28],
+    }
+
+
+def _diff_char_opcodes(old_build: dict, new_build: dict) -> list[tuple]:
+    """Fast 2-stage diff: line-level SequenceMatcher, then char-level inside replace blocks."""
+    ck = (old_build["doc"], old_build["mtime_ms"], new_build["mtime_ms"])
+    if ck in _DIFF_CACHE:
+        return _DIFF_CACHE[ck]
+
+    old_strs = [r["t"] for r in old_build["lines"]]
+    new_strs = [r["t"] for r in new_build["lines"]]
+    old_off = old_build["line_offsets"]
+    new_off = new_build["line_offsets"]
+
+    sm = difflib.SequenceMatcher(None, old_strs, new_strs, autojunk=False)
+    char_ops = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        oi1, oi2 = old_off[i1], old_off[i2]
+        nj1, nj2 = new_off[j1], new_off[j2]
+        if tag in ("equal", "delete", "insert"):
+            char_ops.append((tag, oi1, oi2, nj1, nj2))
+        else:
+            sub_old = "".join(old_strs[i1:i2])
+            sub_new = "".join(new_strs[j1:j2])
+            if len(sub_old) * len(sub_new) <= 25_000_000:
+                csm = difflib.SequenceMatcher(None, sub_old, sub_new, autojunk=False)
+                for ctag, a1, a2, b1, b2 in csm.get_opcodes():
+                    char_ops.append((ctag, oi1 + a1, oi1 + a2, nj1 + b1, nj1 + b2))
+            else:
+                char_ops.append(("replace", oi1, oi2, nj1, nj2))
+
+    if len(_DIFF_CACHE) > 64:
+        _DIFF_CACHE.clear()
+    _DIFF_CACHE[ck] = char_ops
+    return char_ops
+
+
+def _span_to_rects(build: dict, t0: int, t1: int) -> tuple[int, list[list[float]], str]:
+    """Convert a character slice [t0, t1) in build into per-line normalized rects on the dominant page."""
+    n = len(build["char_meta"])
+    if n == 0:
+        return 1, [], ""
+    t0 = max(0, min(n - 1, t0))
+    t1 = max(t0 + 1, min(n, t1))
+    meta = build["char_meta"]
+    page_counts = {}
+    for idx in range(t0, t1):
+        p = meta[idx][0]
+        page_counts[p] = page_counts.get(p, 0) + 1
+    dom_page = max(page_counts, key=page_counts.get)
+
+    by_line = {}
+    for idx in range(t0, t1):
+        p, x0, y0, x1, y1, li = meta[idx]
+        if p != dom_page:
+            continue
+        if li not in by_line:
+            by_line[li] = [x0, y0, x1, y1]
+        else:
+            cur = by_line[li]
+            cur[0] = min(cur[0], x0)
+            cur[1] = min(cur[1], y0)
+            cur[2] = max(cur[2], x1)
+            cur[3] = max(cur[3], y1)
+
+    rects = []
+    for li in sorted(by_line):
+        x0, y0, x1, y1 = by_line[li]
+        px0 = max(0.0, x0 - 0.003)
+        py0 = max(0.0, y0 - 0.002)
+        px1 = min(1.0, x1 + 0.003)
+        py1 = min(1.0, y1 + 0.002)
+        rects.append([round(px0, 4), round(py0, 4), round(max(0.012, px1 - px0), 4), round(max(0.011, py1 - py0), 4)])
+    snippet = build["full_text"][t0:t1][:240]
+    return dom_page, rects, snippet
+
+
+def _map_via_diff(comment: dict, old_build: dict, new_build: dict):
+    """Map comment coordinates from old_build to new_build via character-level diff opcodes."""
+    s0 = comment.get("char_start")
+    s1 = comment.get("char_end")
+    # If old_build exists but char_start wasn't recorded, recover it from old_build!
+    if s0 is None or s1 is None:
+        rec = capture_char_anchor_from_build(old_build, int(comment.get("page", 1)),
+                                             float(comment.get("x", 0.5)), float(comment.get("y", 0.5)),
+                                             float(comment.get("w", 0.0)), float(comment.get("h", 0.0)))
+        s0, s1 = rec.get("char_start"), rec.get("char_end")
+        if s0 is None or s1 is None:
+            return None
+
+    ops = _diff_char_opcodes(old_build, new_build)
+    anchor_mode = comment.get("anchor_mode") or ("span" if (comment.get("w", 0) >= 0.008 or comment.get("h", 0) >= 0.008) else "pin")
+    n_new = len(new_build["char_meta"])
+    if n_new == 0:
+        return None
+
+    # Helper: map a single old char index to new char index + tag
+    def map_point(oi: int) -> tuple[int, str]:
+        for tag, oi1, oi2, nj1, nj2 in ops:
+            if oi1 <= oi < oi2:
+                if tag == "equal":
+                    return min(n_new - 1, nj1 + (oi - oi1)), "equal"
+                if tag == "replace":
+                    frac = (oi - oi1) / max(1, oi2 - oi1)
+                    return min(n_new - 1, nj1 + int(frac * max(0, nj2 - nj1 - 1))), "replace"
+                if tag == "delete":
+                    return min(n_new - 1, max(0, nj1)), "delete"
+        return n_new - 1, "delete"
+
+    # For offset pins (e.g. inside figures), track the anchor char and preserve (dx, dy)
+    if anchor_mode == "offset" and comment.get("pin_char") is not None:
+        new_i, tag = map_point(int(comment["pin_char"]))
+        p, bx0, by0, bx1, by1, _ = new_build["char_meta"][new_i]
+        nx = max(0.02, min(0.98, 0.5 * (bx0 + bx1) + float(comment.get("pin_dx", 0.0))))
+        ny = max(0.02, min(0.98, 0.5 * (by0 + by1) + float(comment.get("pin_dy", 0.0))))
+        w, h = float(comment.get("w", 0.0)), float(comment.get("h", 0.0))
+        if w >= 0.008 or h >= 0.008:
+            rx, ry = max(0.0, nx - w * 0.5), max(0.0, ny - h * 0.5)
+            return {
+                "anchor_status": "moved" if tag == "equal" else "rewritten",
+                "disp_page": p, "disp_x": round(rx, 4), "disp_y": round(ry, 4),
+                "disp_w": w, "disp_h": h, "disp_rects": [[round(rx, 4), round(ry, 4), w, h]],
+                "new_quote": "",
+            }
+        return {
+            "anchor_status": "moved" if tag == "equal" else "rewritten",
+            "disp_page": p, "disp_x": round(nx, 4), "disp_y": round(ny, 4),
+            "disp_w": 0.0, "disp_h": 0.0, "disp_rects": [],
+            "new_quote": "",
+        }
+
+    # For text spans and text pins: collect overlapping opcodes across [s0, s1)
+    span_len = max(1, s1 - s0)
+    equal_chars = 0
+    delete_chars = 0
+    t_starts, t_ends = [], []
+    del_anchor = None
+
+    for tag, oi1, oi2, nj1, nj2 in ops:
+        if oi2 <= s0 or oi1 >= s1:
+            continue
+        ov0, ov1 = max(s0, oi1), min(s1, oi2)
+        ov_len = ov1 - ov0
+        if tag == "equal":
+            equal_chars += ov_len
+            t_starts.append(nj1 + (ov0 - oi1))
+            t_ends.append(nj1 + (ov1 - oi1))
+        elif tag == "replace":
+            f0 = (ov0 - oi1) / max(1, oi2 - oi1)
+            f1 = (ov1 - oi1) / max(1, oi2 - oi1)
+            nt0 = nj1 + int(f0 * (nj2 - nj1))
+            nt1 = nj1 + max(int(f0 * (nj2 - nj1)) + 1, int(round(f1 * (nj2 - nj1))))
+            t_starts.append(min(nj2, nt0))
+            t_ends.append(min(nj2, max(nt0 + 1, nt1)))
+        elif tag == "delete":
+            delete_chars += ov_len
+            if del_anchor is None:
+                del_anchor = nj1
+
+    # Pure deletion: pin right at the deletion site
+    if not t_starts:
+        idx = min(n_new - 1, max(0, del_anchor if del_anchor is not None else 0))
+        p, bx0, by0, bx1, by1, _ = new_build["char_meta"][idx]
+        return {
+            "anchor_status": "deleted",
+            "disp_page": p,
+            "disp_x": round(bx0, 4),
+            "disp_y": round(0.5 * (by0 + by1), 4),
+            "disp_w": 0.0,
+            "disp_h": 0.0,
+            "disp_rects": [],
+            "new_quote": "",
+        }
+
+    t0 = max(0, min(t_starts))
+    t1 = min(n_new, max(t_ends))
+    if t1 <= t0:
+        t1 = min(n_new, t0 + 1)
+
+    # Cap overly wide proportional replace spans to keep highlight crisp
+    if equal_chars < 0.75 * span_len and (t1 - t0) > max(90, span_len * 3):
+        mid = (t0 + t1) // 2
+        half = max(24, min(60, span_len))
+        t0 = max(0, mid - half)
+        t1 = min(n_new, mid + half)
+
+    status = "moved" if equal_chars >= 0.75 * span_len else "rewritten"
+
+    if anchor_mode == "pin":
+        pin_i = comment.get("pin_char")
+        if pin_i is not None:
+            new_i, ptag = map_point(int(pin_i))
+            if ptag == "delete" and equal_chars == 0:
+                status = "deleted"
+        else:
+            new_i = (t0 + t1) // 2
+        p, bx0, by0, bx1, by1, _ = new_build["char_meta"][min(n_new - 1, max(0, new_i))]
+        return {
+            "anchor_status": status,
+            "disp_page": p,
+            "disp_x": round(0.5 * (bx0 + bx1), 4),
+            "disp_y": round(0.5 * (by0 + by1), 4),
+            "disp_w": 0.0,
+            "disp_h": 0.0,
+            "disp_rects": [],
+            "new_quote": new_build["full_text"][t0:t1][:240] if status == "rewritten" else "",
+        }
+
+    dom_page, rects, new_quote = _span_to_rects(new_build, t0, t1)
+    if not rects:
+        return None
+    ux0 = min(r[0] for r in rects)
+    uy0 = min(r[1] for r in rects)
+    ux1 = max(r[0] + r[2] for r in rects)
+    uy1 = max(r[1] + r[3] for r in rects)
+    return {
+        "anchor_status": status,
+        "disp_page": dom_page,
+        "disp_x": round(ux0, 4),
+        "disp_y": round(uy0, 4),
+        "disp_w": round(ux1 - ux0, 4),
+        "disp_h": round(uy1 - uy0, 4),
+        "disp_rects": rects,
+        "new_quote": new_quote if status == "rewritten" else "",
+    }
+
+
+def capture_char_anchor_from_build(build: dict, page_num: int, x: float, y: float, w: float, h: float) -> dict:
+    pr = build["page_char_ranges"].get(page_num)
+    if not pr:
+        return {}
+    p0, p1 = pr
+    meta = build["char_meta"]
+    is_rect = (w >= 0.008 or h >= 0.008)
+    cx0, cy0 = x + w * 0.5, y + h * 0.5
+    if is_rect:
+        rx0, ry0, rx1, ry1 = x - 0.004, y - 0.004, x + w + 0.004, y + h + 0.004
+        hits = [
+            idx for idx in range(p0, p1)
+            if rx0 <= 0.5 * (meta[idx][1] + meta[idx][3]) <= rx1
+            and ry0 <= 0.5 * (meta[idx][2] + meta[idx][4]) <= ry1
+        ]
+        if hits:
+            return {"char_start": min(hits), "char_end": max(hits) + 1}
+    best_idx = min(
+        range(p0, p1),
+        key=lambda idx: (0.5 * (meta[idx][1] + meta[idx][3]) - cx0) ** 2 + (0.5 * (meta[idx][2] + meta[idx][4]) - cy0) ** 2,
+        default=None,
+    )
+    if best_idx is None:
+        return {}
+    li = meta[best_idx][5]
+    return {"char_start": max(build["line_offsets"][li], best_idx - 3), "char_end": min(build["line_offsets"][li + 1], best_idx + 6)}
+
+
+def _ngrams(s: str, n: int = 2) -> set[str]:
+    if len(s) < n:
+        return {s} if s else set()
+    return {s[i:i + n] for i in range(len(s) - n + 1)}
+
+
+def _map_legacy_fallback(comment: dict, new_build: dict):
+    """For legacy comments created before build snapshots existed: exact substring -> high-precision fuzzy line match."""
+    quote = "".join((comment.get("quote") or "").split())
+    if len(quote) < 4:
+        return None
+    orig_page = int(comment.get("page", 1))
+    ox, oy = float(comment.get("x", 0.5)), float(comment.get("y", 0.5))
+    is_pin = (float(comment.get("w", 0.0)) < 0.008 and float(comment.get("h", 0.0)) < 0.008)
+
+    cand_pages = [orig_page] + [pg for pg in (orig_page - 1, orig_page + 1, orig_page - 2, orig_page + 2) if pg in new_build["page_char_ranges"]]
+    ft = new_build["full_text"]
+
+    # 1. Exact compact substring match on nearby pages
+    probes = [quote[:48]]
+    if len(quote) >= 12:
+        probes.append(quote[:24])
+        probes.append(quote[2:22])
+    for pg in cand_pages:
+        p0, p1 = new_build["page_char_ranges"][pg]
+        seg = ft[p0:p1]
+        for pr in probes:
+            if len(pr) < 6:
+                continue
+            pos = seg.find(pr)
+            if pos >= 0:
+                t0 = p0 + pos
+                t1 = t0 + len(pr)
+                dom_page, rects, _ = _span_to_rects(new_build, t0, t1)
+                if rects:
+                    if is_pin:
+                        r0 = rects[0]
+                        return {
+                            "anchor_status": "moved", "disp_page": dom_page,
+                            "disp_x": round(r0[0] + r0[2] * 0.5, 4), "disp_y": round(r0[1] + r0[3] * 0.5, 4),
+                            "disp_w": 0.0, "disp_h": 0.0, "disp_rects": [], "new_quote": "",
+                        }
+                    ux0 = min(r[0] for r in rects); uy0 = min(r[1] for r in rects)
+                    ux1 = max(r[0] + r[2] for r in rects); uy1 = max(r[1] + r[3] for r in rects)
+                    return {
+                        "anchor_status": "moved", "disp_page": dom_page,
+                        "disp_x": round(ux0, 4), "disp_y": round(uy0, 4),
+                        "disp_w": round(ux1 - ux0, 4), "disp_h": round(uy1 - uy0, 4),
+                        "disp_rects": rects, "new_quote": "",
+                    }
+
+    # 2. High-precision 2-gram sliding-window match on the same page (for rewritten legacy comments)
+    if len(quote) < 10:
+        return None
+    qg = _ngrams(quote, 2)
+    best = (0.0, None)
+    for pg in [orig_page]:
+        if pg not in new_build["page_char_ranges"]:
+            continue
+        pg_lines = [(li, ln) for li, ln in enumerate(new_build["lines"]) if ln["p"] == pg]
+        for idx in range(len(pg_lines)):
+            for span in (1, 2):
+                if idx + span > len(pg_lines):
+                    continue
+                cand = "".join(pg_lines[k][1]["t"] for k in range(idx, idx + span))
+                cg = _ngrams(cand, 2)
+                if not cg:
+                    continue
+                score = len(qg & cg) / len(qg)
+                lb = pg_lines[idx][1]["b"]
+                prox = 0.04 * max(0.0, 1.0 - (abs(lb[0] - ox) + abs(lb[1] - oy)))
+                if score >= 0.48 and (score + prox) > best[0]:
+                    li0 = pg_lines[idx][0]
+                    li1 = pg_lines[idx + span - 1][0]
+                    best = (score + prox, (new_build["line_offsets"][li0], new_build["line_offsets"][li1 + 1]))
+
+    if best[1] is not None:
+        t0, t1 = best[1]
+        dom_page, rects, new_q = _span_to_rects(new_build, t0, t1)
+        if rects:
+            if is_pin:
+                r0 = rects[0]
+                return {
+                    "anchor_status": "rewritten", "disp_page": dom_page,
+                    "disp_x": round(r0[0] + r0[2] * 0.5, 4), "disp_y": round(r0[1] + r0[3] * 0.5, 4),
+                    "disp_w": 0.0, "disp_h": 0.0, "disp_rects": [], "new_quote": new_q,
+                }
+            ux0 = min(r[0] for r in rects); uy0 = min(r[1] for r in rects)
+            ux1 = max(r[0] + r[2] for r in rects); uy1 = max(r[1] + r[3] for r in rects)
+            return {
+                "anchor_status": "rewritten", "disp_page": dom_page,
+                "disp_x": round(ux0, 4), "disp_y": round(uy0, 4),
+                "disp_w": round(ux1 - ux0, 4), "disp_h": round(uy1 - uy0, 4),
+                "disp_rects": rects, "new_quote": new_q,
+            }
+    return None
+
+
+def get_pdf_path(doc_key: str) -> Path:
+    if doc_key not in AVAILABLE_PDFS:
+        raise KeyError(doc_key)
+    p = AVAILABLE_PDFS[doc_key]
+    if not p.exists():
+        raise FileNotFoundError(str(p))
+    return p
+
+
+def get_doc_meta(doc_key: str):
+    p = get_pdf_path(doc_key)
+    mtime = p.stat().st_mtime
+    cached = _DOC_CACHE.get(doc_key)
+    if cached and cached[0] == mtime:
+        return cached
+    with _PDF_LOCK, fitz.open(p) as doc:
+        pages = [{"index": i + 1, "width": float(pg.rect.width), "height": float(pg.rect.height)} for i, pg in enumerate(doc)]
+    meta = (mtime, len(pages), pages)
+    _DOC_CACHE[doc_key] = meta
+    for k in [k for k in _PNG_CACHE if k[0] == doc_key and k[1] != mtime]:
+        _PNG_CACHE.pop(k, None)
+    return meta
+
+
+def render_page_png(doc_key: str, page_num: int, dpi: int = 168) -> tuple[bytes, float]:
+    p = get_pdf_path(doc_key)
+    mtime = p.stat().st_mtime
+    dpi = max(96, min(240, int(dpi)))
+    ck = (doc_key, mtime, page_num, dpi)
+    if ck in _PNG_CACHE:
+        return _PNG_CACHE[ck], mtime
+    with _PDF_LOCK, fitz.open(p) as doc:
+        if page_num < 1 or page_num > len(doc):
+            raise IndexError("page out of range")
+        pix = doc[page_num - 1].get_pixmap(dpi=dpi, alpha=False)
+        data = pix.tobytes("png")
+    if len(_PNG_CACHE) > 96:
+        _PNG_CACHE.clear()
+    _PNG_CACHE[ck] = data
+    return data, mtime
+
+
+def extract_quote(doc_key: str, page_num: int, x: float, y: float, w: float, h: float) -> str:
+    p = get_pdf_path(doc_key)
+    with _PDF_LOCK, fitz.open(p) as doc:
+        if page_num < 1 or page_num > len(doc):
+            return ""
+        page = doc[page_num - 1]
+        pw, ph = float(page.rect.width), float(page.rect.height)
+        if w < 0.008 and h < 0.008:
+            pad_x, pad_y = 0.20, 0.020
+            rx0, ry0 = max(0.0, x - pad_x) * pw, max(0.0, y - pad_y) * ph
+            rx1, ry1 = min(1.0, x + pad_x) * pw, min(1.0, y + pad_y) * ph
+        else:
+            rx0, ry0 = max(0.0, x) * pw, max(0.0, y) * ph
+            rx1, ry1 = min(1.0, x + w) * pw, min(1.0, y + h) * ph
+        raw = page.get_text("text", clip=fitz.Rect(rx0, ry0, rx1, ry1)) or ""
+        cleaned = " ".join(line.strip() for line in raw.splitlines() if line.strip())
+        return cleaned[:260]
+
+
+def save_context_snap(cid: str, doc_key: str, page_num: int, x: float, y: float, w: float, h: float) -> bool:
+    """Save a crisp cropped PNG around the commented spot so rewritten text remains inspectable."""
+    try:
+        p = get_pdf_path(doc_key)
+        with _PDF_LOCK, fitz.open(p) as doc:
+            if page_num < 1 or page_num > len(doc):
+                return False
+            page = doc[page_num - 1]
+            pw, ph = float(page.rect.width), float(page.rect.height)
+            cx0 = max(0.0, x - 0.04) * pw
+            cy0 = max(0.0, y - 0.025) * ph
+            cx1 = min(1.0, (x + max(w, 0.02)) + 0.04) * pw
+            cy1 = min(1.0, (y + max(h, 0.02)) + 0.025) * ph
+            # Ensure minimum readable width
+            if (cx1 - cx0) < pw * 0.38:
+                mid = 0.5 * (cx0 + cx1)
+                cx0 = max(0.0, mid - pw * 0.21)
+                cx1 = min(pw, cx0 + pw * 0.42)
+            pix = page.get_pixmap(dpi=150, clip=fitz.Rect(cx0, cy0, cx1, cy1), alpha=False)
+            (review_dir(doc_key) / "snaps").mkdir(parents=True, exist_ok=True)
+            (review_dir(doc_key) / "snaps" / f"{cid}.png").write_bytes(pix.tobytes("png"))
+            return True
+    except Exception:
+        return False
+
+
+def resolve_anchor(comment: dict) -> dict:
+    """Resolve current display coordinates via diff against the original PDF build (or legacy fallback)."""
+    doc_key = comment["doc"]
+    try:
+        cur_mtime, _, _ = get_doc_meta(doc_key)
+    except Exception:
+        return {
+            **comment, "anchor_status": "current", "disp_page": comment.get("page", 1),
+            "disp_x": comment.get("x", 0.5), "disp_y": comment.get("y", 0.5),
+            "disp_w": comment.get("w", 0.0), "disp_h": comment.get("h", 0.0),
+            "disp_rects": [], "new_quote": "",
+        }
+
+    c_mtime = comment.get("pdf_mtime")
+    cur_ms = _mtime_ms(cur_mtime)
+    has_snap = (review_dir(doc_key) / "snaps" / f"{comment['id']}.png").exists()
+
+    # Exact same build -> exact stored coordinates
+    if c_mtime is not None and abs(float(c_mtime) - float(cur_mtime)) < 1e-3:
+        return {
+            **comment, "anchor_status": "current", "has_snap": has_snap,
+            "disp_page": comment["page"], "disp_x": comment["x"], "disp_y": comment["y"],
+            "disp_w": comment.get("w", 0.0), "disp_h": comment.get("h", 0.0),
+            "disp_rects": [], "new_quote": "",
+        }
+
+    ck = (comment["id"], cur_ms)
+    if ck in _REANCHOR_CACHE:
+        return {**comment, **_REANCHOR_CACHE[ck], "has_snap": has_snap}
+
+    found = None
+    try:
+        new_build = get_build_index(doc_key, cur_mtime)
+        if new_build is not None:
+            if c_mtime is not None:
+                old_build = get_build_index(doc_key, c_mtime)
+                if old_build is not None:
+                    found = _map_via_diff(comment, old_build, new_build)
+            if found is None:
+                found = _map_legacy_fallback(comment, new_build)
+    except Exception:
+        found = None
+
+    if not found:
+        found = {
+            "anchor_status": "stale",
+            "disp_page": int(comment.get("page", 1)),
+            "disp_x": comment["x"],
+            "disp_y": comment["y"],
+            "disp_w": comment.get("w", 0.0),
+            "disp_h": comment.get("h", 0.0),
+            "disp_rects": [],
+            "new_quote": "",
+        }
+    _REANCHOR_CACHE[ck] = found
+    return {**comment, **found, "has_snap": has_snap}
+
+
+def load_comments(doc_key: str) -> list[dict]:
+    path = review_dir(doc_key) / "review_comments.json"
+    if not path.exists():
+        return []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError("Invalid comment file")
+    for item in data:
+        if (item.get("doc") != doc_key or type(item.get("number")) is not int
+                or type(item.get("page")) is not int or len(item["id"]) != 10
+                or any(ch not in "0123456789abcdef" for ch in item["id"])):
+            raise ValueError("Invalid comment metadata")
+    return data
+
+
+def save_comments(doc_key: str, comments: list[dict]):
+    folder = review_dir(doc_key)
+    folder.mkdir(parents=True, exist_ok=True)
+    temp = folder / "review_comments.json.tmp"
+    temp.write_text(json.dumps(comments, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temp.replace(folder / "review_comments.json")
+    lines = [f"# {doc_key} のレビュー", ""]
+    open_c = [c for c in comments if not c.get("resolved")]
+    done_c = [c for c in comments if c.get("resolved")]
+    lines.append(f"- 未解決: {len(open_c)} 件 / 解決済み: {len(done_c)} 件")
+    lines.append("")
+    for heading, grp in [("## 未解決の指摘", open_c), ("## 解決済み", done_c)]:
+        if not grp:
+            continue
+        lines.append(heading)
+        lines.append("")
+        for c in sorted(grp, key=lambda r: (r["doc"], r.get("page", 1), r.get("y", 0.0), r.get("created_at", ""))):
+            doc = c["doc"]
+            pg = c.get("page", 1)
+            num = c.get("number", "?")
+            kind = "範囲" if (c.get("w", 0) >= 0.008 or c.get("h", 0) >= 0.008) else "ピン"
+            lines.append(f"### #{num} [{doc} p.{pg}・{kind}]")
+            quote = (c.get("quote") or "").strip()
+            if quote:
+                lines.append(f"> {quote}")
+                lines.append("")
+            lines.append(c.get("text", "").strip())
+            for rep in c.get("replies") or []:
+                lines.append(f"- 返信 ({rep.get('created_at', '')[:16]}): {rep.get('text', '').strip()}")
+            lines.append("")
+    (folder / "review_comments.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Paper Review</title>
+<style>
+  :root {
+    --canvas: #F3F2EE;
+    --surface: #FFFFFF;
+    --surface-subtle: #F8F8F6;
+    --ink: #1E1919;
+    --muted: #635D58;
+    --border: #E2DFDA;
+    --blue: #0061FF;
+    --blue-hover: #0052D9;
+    --blue-soft: rgba(0, 97, 255, 0.12);
+    --amber: #D97706;
+    --amber-fill: rgba(245, 158, 11, 0.18);
+    --amber-fill-active: rgba(0, 97, 255, 0.16);
+    --green: #059669;
+    --stale: #7C6F64;
+    --stale-bg: #F3EFEA;
+    --danger: #DC2626;
+    --radius: 8px;
+    --shadow-page: 0 1px 4px rgba(24, 20, 18, 0.08), 0 8px 24px rgba(24, 20, 18, 0.06);
+    --shadow-pop: 0 8px 28px rgba(24, 20, 18, 0.16), 0 1px 4px rgba(24, 20, 18, 0.08);
+    --font: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans JP", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--canvas); color: var(--ink);
+    font-family: var(--font); font-size: 13.5px; line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  .topbar {
+    height: 52px; flex: 0 0 52px; background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 16px; gap: 12px; z-index: 30;
+  }
+  .topbar-left, .topbar-center, .topbar-right { display: flex; align-items: center; gap: 8px; }
+  .doc-badge {
+    width: 24px; height: 24px; border-radius: 5px; background: var(--blue); color: #fff;
+    display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700;
+  }
+  select.doc-select {
+    font: inherit; font-weight: 600; color: var(--ink); background: var(--surface-subtle);
+    border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; cursor: pointer;
+  }
+  .page-pill { display: inline-flex; align-items: center; gap: 4px; font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12.5px; padding: 0 6px; }
+  .page-input { width: 40px; text-align: center; border: 1px solid var(--border); border-radius: 5px; padding: 2px 4px; font: inherit; color: var(--ink); }
+  .btn {
+    appearance: none; border: 1px solid var(--border); background: var(--surface); color: var(--ink);
+    font: inherit; font-size: 12.5px; font-weight: 500; padding: 5px 10px; border-radius: 6px;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .btn:hover { background: var(--surface-subtle); border-color: #CFCBC4; }
+  .btn-primary { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 600; }
+  .btn-primary:hover { background: var(--blue-hover); border-color: var(--blue-hover); }
+  .btn-icon { width: 30px; height: 30px; padding: 0; justify-content: center; font-size: 14px; }
+  .zoom-label { min-width: 44px; text-align: center; font-variant-numeric: tabular-nums; font-size: 12.5px; color: var(--muted); }
+  .divider { width: 1px; height: 20px; background: var(--border); margin: 0 2px; }
+  .hint-chip { font-size: 12px; color: var(--muted); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 6px; padding: 3px 9px; }
+  .toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(16px);
+    background: #1E1919; color: #fff; padding: 8px 16px; border-radius: 8px;
+    font-size: 12.5px; font-weight: 500; opacity: 0; pointer-events: none;
+    transition: opacity 0.18s, transform 0.18s; z-index: 999;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  .workspace { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+  .pdf-pane {
+    flex: 1; overflow: auto; padding: 24px 28px 80px;
+    display: flex; flex-direction: column; align-items: flex-start; gap: 20px; position: relative;
+  }
+  .page-wrap {
+    position: relative; background: #fff; box-shadow: var(--shadow-page);
+    border-radius: 2px; user-select: none; cursor: crosshair; flex-shrink: 0;
+  }
+  .page-wrap img { display: block; width: 100%; height: 100%; pointer-events: none; }
+  .page-num-tag { position: absolute; top: -10px; left: 0; transform: translateY(-100%); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  .overlay-layer { position: absolute; inset: 0; pointer-events: none; }
+  .draft-rect { position: absolute; border: 2px solid var(--blue); background: var(--blue-soft); border-radius: 3px; pointer-events: none; }
+  .ann-rect {
+    position: absolute; border: 1.5px solid var(--amber); background: var(--amber-fill);
+    border-radius: 3px; pointer-events: auto; cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
+  }
+  .ann-rect.moved { border-color: #0284C7; background: rgba(2, 132, 199, 0.14); }
+  .ann-rect.rewritten { border: 1.5px dashed #6366F1; background: rgba(99, 102, 241, 0.12); }
+  .ann-rect.stale { border: 1.5px dotted var(--stale); background: rgba(124, 111, 100, 0.10); opacity: 0.72; }
+  .ann-rect.resolved { border-color: rgba(5, 150, 105, 0.55); background: rgba(5, 150, 105, 0.08); }
+  .ann-rect.active { border: 2px solid var(--blue); background: var(--amber-fill-active); box-shadow: 0 0 0 3px rgba(0, 97, 255, 0.16); z-index: 6; opacity: 1; }
+  .ann-pin {
+    position: absolute; width: 24px; height: 24px; border-radius: 50% 50% 50% 2px;
+    transform: translate(-50%, -100%) rotate(-45deg); background: var(--amber); color: #fff;
+    border: 2px solid #fff; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+    display: flex; align-items: center; justify-content: center;
+    pointer-events: auto; cursor: pointer; z-index: 5; transition: transform 0.12s, background 0.12s;
+  }
+  .ann-pin span { transform: rotate(45deg); font-size: 10.5px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1; }
+  .ann-pin.moved { background: #0284C7; }
+  .ann-pin.rewritten { background: #6366F1; }
+  .ann-pin.deleted { background: var(--danger); opacity: 0.85; }
+  .ann-pin.stale { background: var(--stale); opacity: 0.65; }
+  .ann-pin.resolved { background: var(--green); opacity: 0.72; }
+  .ann-pin.active { background: var(--blue); transform: translate(-50%, -100%) rotate(-45deg) scale(1.16); z-index: 8; opacity: 1; }
+  .ann-rect-badge {
+    position: absolute; top: -11px; left: -11px; width: 21px; height: 21px; border-radius: 50%;
+    background: var(--amber); color: #fff; border: 1.5px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,0.22);
+    font-size: 10.5px; font-weight: 700; display: flex; align-items: center; justify-content: center; font-variant-numeric: tabular-nums;
+  }
+  .ann-rect.moved .ann-rect-badge { background: #0284C7; }
+  .ann-rect.rewritten .ann-rect-badge { background: #6366F1; }
+  .ann-rect.stale .ann-rect-badge { background: var(--stale); }
+  .ann-rect.resolved .ann-rect-badge { background: var(--green); }
+  .ann-rect.active .ann-rect-badge { background: var(--blue); }
+
+  .composer-pop {
+    position: absolute; width: 310px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; box-shadow: var(--shadow-pop); padding: 12px; z-index: 40; cursor: default;
+  }
+  .composer-quote {
+    font-size: 11.5px; color: var(--muted); background: var(--surface-subtle);
+    border-left: 3px solid var(--blue); padding: 5px 8px; border-radius: 0 4px 4px 0;
+    margin-bottom: 8px; max-height: 62px; overflow: hidden; text-overflow: ellipsis;
+  }
+  .composer-pop textarea {
+    width: 100%; min-height: 74px; resize: vertical; border: 1px solid var(--border);
+    border-radius: 6px; padding: 8px; font: inherit; font-size: 13px; color: var(--ink); outline: none;
+  }
+  .composer-pop textarea:focus { border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue-soft); }
+  .composer-actions { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; }
+  .composer-hint { font-size: 11px; color: var(--muted); }
+
+  .sidebar {
+    width: 376px; flex: 0 0 376px; background: var(--surface);
+    border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0;
+  }
+  .sidebar-header { padding: 12px 16px 10px; border-bottom: 1px solid var(--border); }
+  .sidebar-title-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .sidebar-title { font-weight: 700; font-size: 14px; }
+  .tabs { display: flex; gap: 4px; background: var(--surface-subtle); padding: 3px; border-radius: 7px; }
+  .tab {
+    flex: 1; border: none; background: transparent; color: var(--muted);
+    font: inherit; font-size: 12px; font-weight: 600; padding: 5px 6px; border-radius: 5px; cursor: pointer;
+  }
+  .tab.active { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,0.06); }
+
+  .stale-banner {
+    margin: 10px 12px 0;
+    padding: 9px 11px;
+    background: var(--stale-bg);
+    border: 1px solid #DFD7CD;
+    border-radius: 7px;
+    font-size: 12px;
+    color: var(--ink);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .stale-banner-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .stale-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--muted); cursor: pointer; }
+
+  .comment-list { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .empty-state { text-align: center; color: var(--muted); padding: 36px 18px; font-size: 12.5px; line-height: 1.7; }
+  .card {
+    border: 1px solid var(--border); border-radius: var(--radius); padding: 11px 12px;
+    background: var(--surface); cursor: pointer; transition: border-color 0.12s, box-shadow 0.12s, background 0.12s;
+  }
+  .card:hover { border-color: #C9C4BC; }
+  .card.active { border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue-soft); }
+  .card.resolved { background: #FAFAF8; opacity: 0.78; }
+  .card.stale { border-left: 3px solid var(--stale); }
+  .card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
+  .card-meta { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+  .num-dot {
+    display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 5px;
+    border-radius: 10px; background: var(--amber); color: #fff; font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums;
+  }
+  .card.stale .num-dot { background: var(--stale); }
+  .card.active .num-dot { background: var(--blue); }
+  .card.resolved .num-dot { background: var(--green); }
+  .page-tag { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+  .status-tag {
+    font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 4px;
+    background: var(--stale-bg); color: var(--stale);
+  }
+  .status-tag.moved { background: #E0F2FE; color: #0369A1; }
+  .status-tag.rewritten { background: #EEF2FF; color: #4F46E5; }
+  .status-tag.deleted { background: #FEF2F2; color: var(--danger); }
+  .card-new-quote {
+    font-size: 11px; color: #4338CA; background: #F5F7FF;
+    border-left: 2.5px solid #818CF8; padding: 3px 8px; margin-bottom: 7px;
+    border-radius: 0 4px 4px 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .card-actions { display: flex; gap: 4px; flex-shrink: 0; align-items: flex-start; }
+  .mini-btn { border: none; background: transparent; color: var(--muted); font: inherit; font-size: 11.5px; padding: 2px 6px; border-radius: 4px; cursor: pointer; white-space: nowrap; }
+  .mini-btn:hover { background: var(--surface-subtle); color: var(--ink); }
+  .mini-btn.resolve-on { color: var(--green); font-weight: 600; }
+  .mini-btn.del:hover { color: var(--danger); background: #FEF2F2; }
+  .card-quote {
+    font-size: 11.5px; color: var(--muted); background: var(--surface-subtle);
+    border-left: 2.5px solid #D1CCC4; padding: 4px 8px; margin-bottom: 7px;
+    border-radius: 0 4px 4px 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .card-snap {
+    width: 100%; border: 1px solid var(--border); border-radius: 5px; margin-bottom: 7px;
+    display: block; background: #fff;
+  }
+  .card-text { white-space: pre-wrap; word-break: break-word; font-size: 13px; color: var(--ink); }
+  .replies { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); display: flex; flex-direction: column; gap: 6px; }
+  .reply-item { font-size: 12px; color: var(--ink); background: var(--surface-subtle); padding: 6px 8px; border-radius: 5px; white-space: pre-wrap; }
+  .reply-time { font-size: 10.5px; color: var(--muted); margin-bottom: 2px; }
+  .reply-form { margin-top: 8px; display: flex; gap: 5px; }
+  .reply-form input { min-width: 0; flex: 1; border: 1px solid var(--border); border-radius: 5px; padding: 5px 8px; font: inherit; font-size: 12px; outline: none; }
+  .reply-form input:focus { border-color: var(--blue); }
+
+  .doc-select { max-width: min(25vw, 320px); }
+  .page-wrap { margin-inline: auto; }
+  @media (max-width: 1220px) { .hint-chip, .divider { display: none; } }
+  @media (max-width: 900px) {
+    .workspace { flex-direction: column; }
+    .sidebar { width: 100%; flex: 0 0 42vh; border-left: none; border-top: 1px solid var(--border); }
+    .hint-chip { display: none; }
+  }
+  @media (max-width: 760px) {
+    .topbar { flex-wrap: wrap; height: auto; flex-basis: auto; padding: 7px 10px; gap: 6px; }
+    .topbar-left { width: 100%; }
+    .doc-select { max-width: calc(100vw - 160px); }
+    .page-pill { margin-left: auto; }
+    .topbar-center, .topbar-right { gap: 4px; }
+    .topbar .btn { padding: 4px 6px; font-size: 12px; }
+    .pdf-pane { padding: 30px 10px 70px; }
+    .composer-pop { width: min(320px, 95%) !important; left: 2.5% !important; right: auto !important; }
+    #zoomFit { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="doc-badge">PDF</span>
+      <select id="docSelect" class="doc-select" aria-label="PDF 切替">
+        <!-- documents -->
+      </select>
+      <span class="page-pill">
+        <input id="pageInput" class="page-input" type="number" min="1" value="1" />
+        <span>/ <span id="pageTotal">-</span></span>
+      </span>
+    </div>
+
+    <div class="topbar-center">
+      <button id="zoomOut" class="btn btn-icon" title="縮小">−</button>
+      <span id="zoomLabel" class="zoom-label">100%</span>
+      <button id="zoomIn" class="btn btn-icon" title="拡大">＋</button>
+      <button id="zoomFit" class="btn">幅に合わせる</button>
+      <span class="divider"></span>
+      <span class="hint-chip">クリックでピン ／ ドラッグで範囲コメント</span>
+    </div>
+
+    <div class="topbar-right">
+      <button id="reloadPdf" class="btn" title="PDF 再読み込み">PDF 更新</button>
+      <button id="copyMd" class="btn btn-primary">未解決をコピー</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <main id="pdfPane" class="pdf-pane"></main>
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="sidebar-title-row">
+          <span class="sidebar-title">コメント</span>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span id="saveStatus" style="font-size:11.5px;color:var(--muted);">自動保存</span>
+            <button type="button" id="resolveAllBtn" class="btn" style="padding:2px 8px;font-size:11.5px;display:none;">一括解決</button>
+          </div>
+        </div>
+        <div class="tabs">
+          <button class="tab active" data-filter="open">未解決 (<span id="cntOpen">0</span>)</button>
+          <button class="tab" data-filter="resolved">解決済み (<span id="cntResolved">0</span>)</button>
+          <button class="tab" data-filter="all">すべて (<span id="cntAll">0</span>)</button>
+        </div>
+      </div>
+      <div id="staleBannerHost"></div>
+      <div id="commentList" class="comment-list"></div>
+    </aside>
+  </div>
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+const state = {
+  doc: document.getElementById("docSelect").value,
+  mtime: 0,
+  pages: [],
+  zoom: 1.0,
+  comments: [],
+  filter: "open",
+  showStalePins: false,
+  activeId: null,
+  draft: null,
+};
+
+const pdfPane = document.getElementById("pdfPane");
+const commentList = document.getElementById("commentList");
+const staleBannerHost = document.getElementById("staleBannerHost");
+const pageInput = document.getElementById("pageInput");
+const pageTotal = document.getElementById("pageTotal");
+const zoomLabel = document.getElementById("zoomLabel");
+const docSelect = document.getElementById("docSelect");
+const toastEl = document.getElementById("toast");
+
+let toastTimer = null;
+function showToast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2200);
+}
+
+async function api(url, opts = {}) {
+  const request = new URL(url, location.href);
+  request.searchParams.set("doc", state.doc);
+  const res = await fetch(request, { ...opts, headers: { ...opts.headers, "X-Paper-Review": "1" } });
+  if (!res.ok) {
+    const error = new Error(await res.text());
+    error.status = res.status;
+    throw error;
+  }
+  return res.json();
+}
+
+function basePageWidth() {
+  const avail = Math.max(260, pdfPane.clientWidth - (innerWidth <= 760 ? 20 : 72));
+  return Math.min(820, avail);
+}
+
+async function loadDocument(forceReload = false) {
+  const meta = await api(`/api/doc?doc=${encodeURIComponent(state.doc)}`);
+  state.mtime = meta.mtime;
+  state.pages = meta.pages;
+  pageTotal.textContent = String(meta.pages.length);
+  pageInput.max = String(meta.pages.length);
+  renderPages();
+  await loadComments();
+  if (forceReload) showToast(`${state.doc} を再読み込みしました`);
+}
+
+async function loadComments() {
+  state.comments = await api("/api/comments");
+  renderSidebar();
+  renderOverlays();
+}
+
+function renderPages() {
+  pdfPane.innerHTML = "";
+  const baseW = basePageWidth() * state.zoom;
+  for (const pg of state.pages) {
+    const ratio = pg.height / pg.width;
+    const w = Math.round(baseW);
+    const h = Math.round(baseW * ratio);
+    const wrap = document.createElement("div");
+    wrap.className = "page-wrap";
+    wrap.dataset.page = String(pg.index);
+    wrap.style.width = `${w}px`;
+    wrap.style.height = `${h}px`;
+
+    const tag = document.createElement("div");
+    tag.className = "page-num-tag";
+    tag.textContent = `p.${pg.index}`;
+    wrap.appendChild(tag);
+
+    const img = document.createElement("img");
+    img.loading = pg.index <= 3 ? "eager" : "lazy";
+    img.alt = `Page ${pg.index}`;
+    img.src = `/api/page?doc=${encodeURIComponent(state.doc)}&page=${pg.index}&v=${state.mtime}`;
+    wrap.appendChild(img);
+
+    const ov = document.createElement("div");
+    ov.className = "overlay-layer";
+    wrap.appendChild(ov);
+
+    attachDrawHandlers(wrap, pg.index);
+    pdfPane.appendChild(wrap);
+  }
+  zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
+}
+
+function attachDrawHandlers(wrap, pageNum) {
+  let dragging = false;
+  let sx = 0, sy = 0;
+  let draftEl = null;
+
+  wrap.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest(".composer-pop") || e.target.closest(".ann-pin") || e.target.closest(".ann-rect")) return;
+    closeComposer();
+    const r = wrap.getBoundingClientRect();
+    sx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    sy = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+    dragging = true;
+    wrap.setPointerCapture(e.pointerId);
+
+    draftEl = document.createElement("div");
+    draftEl.className = "draft-rect";
+    draftEl.style.left = `${sx * 100}%`;
+    draftEl.style.top = `${sy * 100}%`;
+    draftEl.style.width = "0%";
+    draftEl.style.height = "0%";
+    wrap.querySelector(".overlay-layer").appendChild(draftEl);
+  });
+
+  wrap.addEventListener("pointermove", (e) => {
+    if (!dragging || !draftEl) return;
+    const r = wrap.getBoundingClientRect();
+    const cx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    const cy = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+    const x = Math.min(sx, cx), y = Math.min(sy, cy);
+    const w = Math.abs(cx - sx), h = Math.abs(cy - sy);
+    draftEl.style.left = `${x * 100}%`;
+    draftEl.style.top = `${y * 100}%`;
+    draftEl.style.width = `${w * 100}%`;
+    draftEl.style.height = `${h * 100}%`;
+  });
+
+  wrap.addEventListener("pointerup", async (e) => {
+    if (!dragging) return;
+    dragging = false;
+    wrap.releasePointerCapture(e.pointerId);
+    const r = wrap.getBoundingClientRect();
+    const cx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    const cy = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+    const x = Math.min(sx, cx), y = Math.min(sy, cy);
+    const w = Math.abs(cx - sx), h = Math.abs(cy - sy);
+    const isPin = w < 0.012 && h < 0.012;
+    const draft = {
+      page: pageNum,
+      x: isPin ? sx : x,
+      y: isPin ? sy : y,
+      w: isPin ? 0 : w,
+      h: isPin ? 0 : h,
+      quote: "",
+    };
+    try {
+      const q = await api(`/api/quote?doc=${encodeURIComponent(state.doc)}&page=${pageNum}&x=${draft.x}&y=${draft.y}&w=${draft.w}&h=${draft.h}`);
+      draft.quote = q.quote || "";
+    } catch (_) {}
+    state.draft = draft;
+    if (draftEl) draftEl.remove();
+    draftEl = null;
+    renderOverlays();
+    openComposer(wrap, draft);
+  });
+}
+
+function closeComposer() {
+  document.querySelectorAll(".composer-pop").forEach((el) => el.remove());
+  if (state.draft) { state.draft = null; renderOverlays(); }
+}
+
+function openComposer(wrap, draft) {
+  document.querySelectorAll(".composer-pop").forEach((el) => el.remove());
+  const pop = document.createElement("div");
+  pop.className = "composer-pop";
+
+  const px = (draft.x + draft.w) * 100;
+  const py = (draft.y + draft.h) * 100;
+  if (px > 56) pop.style.right = `${Math.max(2, 100 - draft.x * 100)}%`;
+  else pop.style.left = `${Math.min(62, px + 1.5)}%`;
+  if (py > 74) pop.style.bottom = `${Math.max(2, 100 - draft.y * 100)}%`;
+  else pop.style.top = `${Math.min(76, draft.y * 100)}%`;
+
+  pop.innerHTML = `
+    ${draft.quote ? `<div class="composer-quote">${escapeHtml(draft.quote)}</div>` : ""}
+    <textarea id="draftText" placeholder="この箇所への指摘を入力…"></textarea>
+    <div class="composer-actions">
+      <span class="composer-hint">⌘/Ctrl + Enter で保存</span>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn" id="cancelDraft">キャンセル</button>
+        <button type="button" class="btn btn-primary" id="submitDraft">投稿</button>
+      </div>
+    </div>
+  `;
+  wrap.appendChild(pop);
+
+  const ta = pop.querySelector("#draftText");
+  ta.focus();
+  const submit = async () => {
+    const text = ta.value.trim();
+    if (!text) { ta.focus(); return; }
+    const button = pop.querySelector("#submitDraft");
+    if (button.disabled) return;
+    button.disabled = true;
+    let created;
+    try {
+      created = await api("/api/comments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          pdf_mtime: state.mtime, page: draft.page,
+          x: draft.x, y: draft.y, w: draft.w, h: draft.h,
+          quote: draft.quote, text,
+        }),
+      });
+    } catch (error) {
+      button.disabled = false;
+      showToast(error.status === 409
+        ? "原稿が更新されました。入力をコピーしてからPDFを再読み込みしてください。"
+        : "保存できませんでした。PDFの保存先に書き込めるか確認してください。");
+      return;
+    }
+    state.comments.push(created);
+    state.activeId = created.id;
+    state.draft = null;
+    pop.remove();
+    renderSidebar();
+    renderOverlays();
+    scrollCardIntoView(created.id);
+    showToast(`#${created.number} を保存しました`);
+  };
+  pop.querySelector("#cancelDraft").onclick = closeComposer;
+  pop.querySelector("#submitDraft").onclick = submit;
+  ta.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") { ev.preventDefault(); submit(); }
+    if (ev.key === "Escape") { ev.preventDefault(); closeComposer(); }
+  });
+}
+
+function docComments() {
+  return state.comments.filter((c) => (c.doc) === state.doc);
+}
+
+function visibleComments() {
+  const list = docComments();
+  if (state.filter === "open") return list.filter((c) => !c.resolved);
+  if (state.filter === "resolved") return list.filter((c) => c.resolved);
+  return list;
+}
+
+function renderOverlays() {
+  const byPage = new Map();
+  for (const c of visibleComments()) {
+    const isStale = c.anchor_status === "stale";
+    if (isStale && !state.showStalePins && c.id !== state.activeId) continue;
+    const pg = c.disp_page || c.page;
+    if (!byPage.has(pg)) byPage.set(pg, []);
+    byPage.get(pg).push(c);
+  }
+  document.querySelectorAll(".page-wrap").forEach((wrap) => {
+    const pageNum = Number(wrap.dataset.page);
+    const ov = wrap.querySelector(".overlay-layer");
+    ov.innerHTML = "";
+
+    if (state.draft && state.draft.page === pageNum) {
+      if (state.draft.w > 0 || state.draft.h > 0) {
+        const d = document.createElement("div");
+        d.className = "draft-rect";
+        d.style.left = `${state.draft.x * 100}%`;
+        d.style.top = `${state.draft.y * 100}%`;
+        d.style.width = `${state.draft.w * 100}%`;
+        d.style.height = `${state.draft.h * 100}%`;
+        ov.appendChild(d);
+      } else {
+        const p = document.createElement("div");
+        p.className = "ann-pin active";
+        p.style.left = `${state.draft.x * 100}%`;
+        p.style.top = `${state.draft.y * 100}%`;
+        p.innerHTML = "<span>+</span>";
+        ov.appendChild(p);
+      }
+    }
+
+    for (const c of (byPage.get(pageNum) || [])) {
+      const isActive = c.id === state.activeId;
+      const x = c.disp_x ?? c.x, y = c.disp_y ?? c.y, w = c.disp_w ?? c.w, h = c.disp_h ?? c.h;
+      const st = c.anchor_status || "current";
+      const stCls = st !== "current" ? ` ${st}` : "";
+      const rects = Array.isArray(c.disp_rects) && c.disp_rects.length ? c.disp_rects : null;
+      const isRect = Boolean(rects) || (w || 0) >= 0.008 || (h || 0) >= 0.008;
+      if (isRect && st !== "deleted") {
+        const list = rects || [[x, y, w, h]];
+        list.forEach((rc, idx) => {
+          const el = document.createElement("div");
+          el.className = `ann-rect${stCls}${c.resolved ? " resolved" : ""}${isActive ? " active" : ""}`;
+          el.style.left = `${rc[0] * 100}%`; el.style.top = `${rc[1] * 100}%`;
+          el.style.width = `${rc[2] * 100}%`; el.style.height = `${rc[3] * 100}%`;
+          if (idx === 0) el.innerHTML = `<div class="ann-rect-badge">${c.number}</div>`;
+          el.onclick = (e) => { e.stopPropagation(); selectComment(c.id, false); };
+          ov.appendChild(el);
+        });
+      } else {
+        const pin = document.createElement("div");
+        pin.className = `ann-pin${stCls}${c.resolved ? " resolved" : ""}${isActive ? " active" : ""}`;
+        pin.style.left = `${x * 100}%`; pin.style.top = `${y * 100}%`;
+        pin.innerHTML = `<span>${c.number}</span>`;
+        pin.onclick = (e) => { e.stopPropagation(); selectComment(c.id, false); };
+        ov.appendChild(pin);
+      }
+    }
+  });
+}
+
+function renderSidebar() {
+  const all = docComments();
+  const openItems = all.filter((c) => !c.resolved);
+  const openCnt = openItems.length;
+  const resCnt = all.length - openCnt;
+  document.getElementById("cntOpen").textContent = String(openCnt);
+  document.getElementById("cntResolved").textContent = String(resCnt);
+  document.getElementById("cntAll").textContent = String(all.length);
+
+  const resolveAllBtn = document.getElementById("resolveAllBtn");
+  if (openCnt > 0) {
+    resolveAllBtn.style.display = "inline-flex";
+    resolveAllBtn.textContent = `一括解決 (${openCnt})`;
+    resolveAllBtn.onclick = async () => {
+      if (!confirm(`未解決の ${openCnt} 件をまとめて解決済みにしますか？`)) return;
+      const res = await api(`/api/comments/resolve-all?doc=${encodeURIComponent(state.doc)}`, { method: "POST" });
+      await loadComments();
+      showToast(`未解決 ${res.resolved} 件をまとめて解決済みにしました`);
+    };
+  } else {
+    resolveAllBtn.style.display = "none";
+  }
+
+  // Stale banner when PDF was rebuilt and old open comments no longer match text
+  const staleOpen = openItems.filter((c) => c.anchor_status === "stale");
+  if (staleOpen.length > 0 && state.filter !== "resolved") {
+    staleBannerHost.innerHTML = `
+      <div class="stale-banner">
+        <div>改訂前の指摘が <b>${staleOpen.length} 件</b>あります（ズレ防止のため PDF 上の枠を非表示中）。</div>
+        <div class="stale-banner-actions">
+          <label class="stale-toggle">
+            <input type="checkbox" id="toggleStalePins" ${state.showStalePins ? "checked" : ""} />
+            旧位置を表示
+          </label>
+          <button type="button" class="btn" id="resolveStaleBtn" style="padding:3px 9px;font-size:11.5px;">旧版をまとめて解決</button>
+        </div>
+      </div>
+    `;
+    document.getElementById("toggleStalePins").onchange = (e) => {
+      state.showStalePins = e.target.checked;
+      renderOverlays();
+    };
+    document.getElementById("resolveStaleBtn").onclick = async () => {
+      await api(`/api/comments/resolve-stale?doc=${encodeURIComponent(state.doc)}`, { method: "POST" });
+      await loadComments();
+      showToast(`旧版の未解決 ${staleOpen.length} 件を解決済みにしました`);
+    };
+  } else {
+    staleBannerHost.innerHTML = "";
+  }
+
+  const items = visibleComments().slice().sort((a, b) => ((a.disp_page || a.page) - (b.disp_page || b.page)) || ((a.disp_y ?? a.y) - (b.disp_y ?? b.y)) || (a.number - b.number));
+  if (!items.length) {
+    commentList.innerHTML = `
+      <div class="empty-state">
+        表示するコメントはありません。<br />
+        左の PDF 上をクリックまたはドラッグすると<br />
+        その箇所に指摘を残せます。
+      </div>
+    `;
+    return;
+  }
+
+  commentList.innerHTML = "";
+  for (const c of items) {
+    const st = c.anchor_status || "current";
+    const isStale = st === "stale";
+    const card = document.createElement("div");
+    card.className = `card${isStale ? " stale" : ""}${c.resolved ? " resolved" : ""}${c.id === state.activeId ? " active" : ""}`;
+    card.dataset.id = c.id;
+
+    const badgeMap = {
+      moved: `<span class="status-tag moved">位置追従</span>`,
+      rewritten: `<span class="status-tag rewritten">改訂先へ追従</span>`,
+      deleted: `<span class="status-tag deleted">削除箇所</span>`,
+      stale: `<span class="status-tag">改訂前・位置移動</span>`,
+    };
+    const statusBadge = badgeMap[st] || "";
+
+    const snapHtml = (c.has_snap && (st === "rewritten" || st === "deleted" || isStale || c.id === state.activeId))
+      ? `<img class="card-snap" src="/api/snap/${encodeURIComponent(c.id)}?doc=${encodeURIComponent(c.doc)}" alt="コメント時の該当箇所" loading="lazy" />`
+      : "";
+
+    const newQuoteHtml = (st === "rewritten" && c.new_quote && c.new_quote !== c.quote)
+      ? `<div class="card-new-quote">改訂後: ${escapeHtml(c.new_quote)}</div>`
+      : "";
+
+    const repliesHtml = (c.replies || []).map((r) => `
+      <div class="reply-item"><div class="reply-time">${escapeHtml((r.created_at || "").slice(5, 16).replace("T", " "))}</div>${escapeHtml(r.text)}</div>
+    `).join("");
+
+    card.innerHTML = `
+      <div class="card-top">
+        <div class="card-meta">
+          <span class="num-dot">#${c.number}</span>
+          <span class="page-tag">p.${c.disp_page || c.page}</span>
+          ${statusBadge}
+          <span>${escapeHtml((c.created_at || "").slice(5, 16).replace("T", " "))}</span>
+        </div>
+        <div class="card-actions">
+          <button type="button" class="mini-btn ${c.resolved ? "resolve-on" : ""}" data-act="toggle">
+            ${c.resolved ? "解決済" : "解決"}
+          </button>
+          <button type="button" class="mini-btn del" data-act="delete">削除</button>
+        </div>
+      </div>
+      ${snapHtml}
+      ${c.quote ? `<div class="card-quote">${escapeHtml(c.quote)}</div>` : ""}
+      ${newQuoteHtml}
+      <div class="card-text">${escapeHtml(c.text)}</div>
+      ${repliesHtml ? `<div class="replies">${repliesHtml}</div>` : ""}
+      <form class="reply-form">
+        <input type="text" placeholder="返信を追加…" />
+        <button type="submit" class="btn" style="padding:3px 8px;font-size:11.5px;">返信</button>
+      </form>
+    `;
+
+    card.addEventListener("click", (e) => {
+      if (e.target.closest("button") || e.target.closest("input")) return;
+      selectComment(c.id, true);
+    });
+    card.querySelector('[data-act="toggle"]').onclick = async () => {
+      const updated = await api(`/api/comments/${c.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ resolved: !c.resolved }),
+      });
+      replaceComment(updated);
+    };
+    card.querySelector('[data-act="delete"]').onclick = async () => {
+      if (!confirm(`#${c.number} のコメントを削除しますか？`)) return;
+      await api(`/api/comments/${c.id}`, { method: "DELETE" });
+      state.comments = state.comments.filter((x) => x.id !== c.id);
+      if (state.activeId === c.id) state.activeId = null;
+      renderSidebar();
+      renderOverlays();
+      showToast(`#${c.number} を削除しました`);
+    };
+    card.querySelector(".reply-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const inp = e.target.querySelector("input");
+      const text = inp.value.trim();
+      if (!text) return;
+      const updated = await api(`/api/comments/${c.id}/reply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      replaceComment(updated);
+    };
+    commentList.appendChild(card);
+  }
+}
+
+function replaceComment(updated) {
+  const idx = state.comments.findIndex((x) => x.id === updated.id);
+  if (idx >= 0) state.comments[idx] = updated;
+  renderSidebar();
+  renderOverlays();
+}
+
+function selectComment(id, scrollPdf) {
+  state.activeId = id;
+  renderSidebar();
+  renderOverlays();
+  scrollCardIntoView(id);
+  if (scrollPdf) {
+    const c = state.comments.find((x) => x.id === id);
+    if (c) scrollToPage(c.disp_page || c.page, c.disp_y ?? c.y);
+  }
+}
+
+function scrollCardIntoView(id) {
+  const el = commentList.querySelector(`.card[data-id="${CSS.escape(id)}"]`);
+  if (el) el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+function scrollToPage(pageNum, yFrac = 0) {
+  const wrap = pdfPane.querySelector(`.page-wrap[data-page="${pageNum}"]`);
+  if (!wrap) return;
+  const top = wrap.offsetTop + Math.max(0, yFrac - 0.25) * wrap.offsetHeight;
+  pdfPane.scrollTo({ top: Math.max(0, top - 16), behavior: "smooth" });
+  pageInput.value = String(pageNum);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+}
+
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.onclick = () => {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.filter = btn.dataset.filter;
+    renderSidebar();
+    renderOverlays();
+  };
+});
+
+docSelect.onchange = async () => {
+  closeComposer();
+  sessionStorage.setItem("selectedPDF", docSelect.value);
+  location.reload();
+};
+
+pageInput.onchange = () => {
+  const n = Math.max(1, Math.min(state.pages.length || 1, Number(pageInput.value) || 1));
+  scrollToPage(n, 0);
+};
+
+pdfPane.addEventListener("scroll", () => {
+  const mid = pdfPane.scrollTop + pdfPane.clientHeight * 0.3;
+  let cur = 1;
+  pdfPane.querySelectorAll(".page-wrap").forEach((w) => {
+    if (w.offsetTop <= mid) cur = Number(w.dataset.page);
+  });
+  if (document.activeElement !== pageInput) pageInput.value = String(cur);
+});
+
+document.getElementById("zoomIn").onclick = () => { state.zoom = Math.min(2.0, +(state.zoom + 0.15).toFixed(2)); renderPages(); renderOverlays(); };
+document.getElementById("zoomOut").onclick = () => { state.zoom = Math.max(0.6, +(state.zoom - 0.15).toFixed(2)); renderPages(); renderOverlays(); };
+document.getElementById("zoomFit").onclick = () => { state.zoom = 1.0; renderPages(); renderOverlays(); };
+document.getElementById("reloadPdf").onclick = () => loadDocument(true);
+
+document.getElementById("copyMd").onclick = async () => {
+  const openItems = docComments().filter((c) => !c.resolved).sort((a, b) => (a.page - b.page) || (a.y - b.y));
+  if (!openItems.length) { showToast("未解決のコメントはありません"); return; }
+  const md = openItems.map((c) => {
+    const q = c.quote ? `> ${c.quote}\n` : "";
+    return `- **[${c.doc} p.${c.disp_page || c.page} #${c.number}]**\n${q}  ${c.text.replace(/\n/g, "\n  ")}`;
+  }).join("\n\n");
+  try {
+    await navigator.clipboard.writeText(md);
+    showToast(`未解決 ${openItems.length} 件をコピーしました`);
+  } catch (_) {
+    showToast("クリップボードへのコピーに失敗しました（review_comments.md に保存済み）");
+  }
+};
+
+setInterval(async () => {
+  try {
+    const meta = await api(`/api/doc?doc=${encodeURIComponent(state.doc)}`);
+    if (state.draft || document.querySelector(".reply-form input:focus")) return;
+    if (meta.mtime && meta.mtime !== state.mtime) {
+      state.mtime = meta.mtime;
+      state.pages = meta.pages;
+      pageTotal.textContent = String(meta.pages.length);
+      pageInput.max = String(meta.pages.length);
+      renderPages();
+      await loadComments();
+      showToast(`${state.doc} の更新を反映しました`);
+    }
+  } catch (_) {}
+}, 6000);
+
+const previous = sessionStorage.getItem("selectedPDF");
+if ([...docSelect.options].some(o => o.value === previous)) {
+  state.doc = docSelect.value = previous;
+}
+window.addEventListener("unhandledrejection", () => showToast("処理に失敗しました。起動した端末を確認してください。"));
+loadDocument(false).catch(() => {
+  pdfPane.textContent = "PDFまたはコメントを読み込めません。ファイルを確認して再読み込みしてください。";
+});
+</script>
+</body>
+</html>
+"""
+
+
+class ReviewHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_json(self, obj, status=HTTPStatus.OK):
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if length > 0 else b"{}"
+        return json.loads(body.decode("utf-8"))
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        local_hosts = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
+        if os.environ.get("PORTLESS_URL"):
+            local_hosts.add(urllib.parse.urlsplit(os.environ["PORTLESS_URL"]).netloc)
+        if self.headers.get("Host") not in local_hosts:
+            self.send_error(HTTPStatus.FORBIDDEN)
+            return False
+        if self.command != "GET" and self.headers.get("X-Paper-Review") != "1":
+            self.send_error(HTTPStatus.FORBIDDEN)
+            return False
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        self.doc_key = query.get("doc", [next(iter(AVAILABLE_PDFS))])[0]
+        if self.doc_key not in AVAILABLE_PDFS:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return False
+        return True
+
+    def do_GET(self):
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        doc_key = self.doc_key
+
+        if path in ("/", "/index.html"):
+            options = "".join(f'<option value="{html.escape(name)}">{html.escape(name)}</option>' for name in AVAILABLE_PDFS)
+            raw = HTML_PAGE.replace("<!-- documents -->", options).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if path == "/api/doc":
+            try:
+                mtime, n_pages, pages = get_doc_meta(doc_key)
+                self._send_json({"doc": doc_key, "mtime": mtime, "page_count": n_pages, "pages": pages})
+            except Exception as e:
+                self._send_json({"error": str(e)}, HTTPStatus.NOT_FOUND)
+            return
+
+        if path == "/api/page":
+            page_num = int(qs.get("page", ["1"])[0])
+            dpi = int(qs.get("dpi", ["168"])[0])
+            try:
+                data, _ = render_page_png(doc_key, page_num, dpi=dpi)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as e:
+                self._send_json({"error": str(e)}, HTTPStatus.NOT_FOUND)
+            return
+
+        if path.startswith("/api/snap/"):
+            cid = path[len("/api/snap/"):]
+            sp = review_dir(doc_key) / "snaps" / f"{Path(cid).name}.png"
+            if not sp.exists():
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            data = sp.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path == "/api/quote":
+            page_num = int(qs.get("page", ["1"])[0])
+            x = float(qs.get("x", ["0"])[0])
+            y = float(qs.get("y", ["0"])[0])
+            w = float(qs.get("w", ["0"])[0])
+            h = float(qs.get("h", ["0"])[0])
+            try:
+                quote = extract_quote(doc_key, page_num, x, y, w, h)
+                self._send_json({"quote": quote})
+            except Exception as e:
+                self._send_json({"quote": "", "error": str(e)})
+            return
+
+        if path == "/api/comments":
+            with _LOCK:
+                raw_comments = load_comments(doc_key)
+            enriched = [resolve_anchor(c) for c in raw_comments]
+            self._send_json(enriched)
+            return
+
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        doc_key = self.doc_key
+
+        if path == "/api/comments/resolve-all":
+            with _LOCK:
+                comments = load_comments(doc_key)
+                count = 0
+                for c in comments:
+                    if (c["doc"] == doc_key) and not c.get("resolved"):
+                        c["resolved"] = True
+                        count += 1
+                save_comments(doc_key, comments)
+            self._send_json({"resolved": count})
+            return
+
+        if path == "/api/comments/resolve-stale":
+            with _LOCK:
+                comments = load_comments(doc_key)
+                count = 0
+                for c in comments:
+                    if (c["doc"] == doc_key) and not c.get("resolved"):
+                        if resolve_anchor(c).get("anchor_status") == "stale":
+                            c["resolved"] = True
+                            count += 1
+                save_comments(doc_key, comments)
+            self._send_json({"resolved": count})
+            return
+
+        if path == "/api/comments":
+            payload = self._read_json()
+            try:
+                cur_mtime, _, _ = get_doc_meta(doc_key)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            if payload.get("pdf_mtime") != cur_mtime:
+                self._send_json({"error": "PDF changed"}, HTTPStatus.CONFLICT)
+                return
+            cid = uuid.uuid4().hex[:10]
+            page = int(payload.get("page", 1))
+            x, y = float(payload.get("x", 0.5)), float(payload.get("y", 0.5))
+            w, h = float(payload.get("w", 0.0)), float(payload.get("h", 0.0))
+            save_context_snap(cid, doc_key, page, x, y, w, h)
+            anchor_info = capture_char_anchor(doc_key, page, x, y, w, h)
+            with _LOCK:
+                comments = load_comments(doc_key)
+                next_num = max((c.get("number", 0) for c in comments), default=0) + 1
+                item = {
+                    "id": cid,
+                    "number": next_num,
+                    "doc": doc_key,
+                    "pdf_mtime": cur_mtime,
+                    "page": page,
+                    "x": x, "y": y, "w": w, "h": h,
+                    "quote": str(payload.get("quote", "")),
+                    "text": str(payload.get("text", "")),
+                    "resolved": False,
+                    "created_at": datetime.now().isoformat(timespec="seconds"),
+                    "replies": [],
+                    **anchor_info,
+                }
+                comments.append(item)
+                save_comments(doc_key, comments)
+            self._send_json(resolve_anchor(item), HTTPStatus.CREATED)
+            return
+
+        if path.startswith("/api/comments/") and path.endswith("/reply"):
+            cid = path[len("/api/comments/"):-len("/reply")]
+            payload = self._read_json()
+            with _LOCK:
+                comments = load_comments(doc_key)
+                target = next((c for c in comments if c["id"] == cid), None)
+                if not target:
+                    self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                target.setdefault("replies", []).append({
+                    "id": uuid.uuid4().hex[:8],
+                    "text": str(payload.get("text", "")),
+                    "created_at": datetime.now().isoformat(timespec="seconds"),
+                })
+                save_comments(doc_key, comments)
+            self._send_json(resolve_anchor(target))
+            return
+
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_PATCH(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        doc_key = self.doc_key
+        if path.startswith("/api/comments/"):
+            cid = path[len("/api/comments/"):]
+            payload = self._read_json()
+            with _LOCK:
+                comments = load_comments(doc_key)
+                target = next((c for c in comments if c["id"] == cid), None)
+                if not target:
+                    self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                if "resolved" in payload:
+                    target["resolved"] = bool(payload["resolved"])
+                if "text" in payload:
+                    target["text"] = str(payload["text"])
+                save_comments(doc_key, comments)
+            self._send_json(resolve_anchor(target))
+            return
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_DELETE(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        doc_key = self.doc_key
+        if path.startswith("/api/comments/"):
+            cid = path[len("/api/comments/"):]
+            with _LOCK:
+                comments = load_comments(doc_key)
+                new_comments = [c for c in comments if c["id"] != cid]
+                if len(new_comments) == len(comments):
+                    self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                save_comments(doc_key, new_comments)
+            self._send_json({"deleted": cid})
+            return
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="PDFをブラウザでレビューします。")
+    ap.add_argument("pdf", nargs="*", type=Path, help="省略時は作業フォルダ内のPDFを開きます")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "0")))
+    ap.add_argument("--no-browser", action="store_true")
+    args = ap.parse_args()
+    files = args.pdf or sorted(p for p in Path.cwd().iterdir()
+                               if p.is_file() and p.suffix.lower() == ".pdf" and not p.name.startswith("."))
+    if not files:
+        ap.error("このフォルダにPDFを置くか、引数にPDFのパスを指定してください。")
+    for path in files:
+        if not path.is_file() or path.suffix.lower() != ".pdf":
+            ap.error(f"PDFが見つかりません。{path}")
+        if path.name in AVAILABLE_PDFS:
+            ap.error(f"同じ名前のPDFがあります。{path.name}")
+        AVAILABLE_PDFS[path.name] = path.absolute()
+    with ThreadingHTTPServer(("127.0.0.1", args.port), ReviewHandler) as server:
+        url = f"http://127.0.0.1:{server.server_port}/"
+        print(f"Paper Review  {url}  (Ctrl+C で終了)", flush=True)
+        if not args.no_browser:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()
