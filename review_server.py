@@ -1421,6 +1421,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .page-wrap { -webkit-user-select:none; -webkit-touch-callout:none; }
   .composer-pop textarea { -webkit-user-select:text; user-select:text; }
   .pdf-pane.marking .page-wrap { touch-action:none; cursor:crosshair; }
+  .pdf-pane.marking .saved-mark { pointer-events:none; }
   .mobile-tools, #mark, #listToggle { display:none; }
   #mark[aria-pressed=true], #listToggle[aria-expanded=true] {
     background:var(--blue); color:white; border-color:var(--blue);
@@ -1449,7 +1450,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .page-wrap { width:calc(100% * var(--zoom)); cursor:default; }
     .page-num-tag { top:-5px; }
     .page-wrap:first-child .page-num-tag { display:none; }
-    .pdf-pane:not(.with-comments) .saved-mark { display:none; }
+    .pdf-pane:not(.with-comments) :is(.ann-rect-badge, .ann-pin.saved-mark span) { display:none; }
+    .pdf-pane:not(.with-comments) .ann-pin.saved-mark { width:16px; height:16px; }
     .sidebar { display:none; flex:0 0 48%; width:100%; overflow-y:auto; }
     .sidebar.shown { display:flex; }
     .sidebar .mobile-tools .btn { padding-inline:6px; font-size:12px; }
@@ -2780,6 +2782,11 @@ function twoFingers(e) {
     distance:Math.max(1, Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY))};
 }
 pdfPane.addEventListener("touchstart", e => {
+  // A tap used to draw a pin must not also click the highlight beneath it.
+  if (e.touches.length === 1 && pdfPane.classList.contains("marking")
+      && e.target.closest(".page-wrap") && !e.target.closest(".composer-pop") && e.cancelable) {
+    e.preventDefault();
+  }
   if (e.touches.length !== 2 || e.target.closest(".composer-pop") || !state.pages.length) return;
   if (e.cancelable) e.preventDefault();
   const point = twoFingers(e);
