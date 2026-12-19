@@ -1,18 +1,22 @@
 # Paper Review
 
+論文の PDF で気になる一文をなぞって、コメントを書きます。Claude Code や Codex に、引用箇所と前後の本文をまとめて渡せます。共著者には注釈付き PDF を 1 ファイル送れば、いつもの PDF ビューアで指摘を読んでもらえます。
+
+**[ブラウザでデモを試す](https://rozwer.github.io/paper-review-desktop/)**　·　[Windows x64 をダウンロード](https://github.com/rozwer/paper-review-desktop/releases/latest/download/Paper-Review-Windows-x64.zip)　·　[Mac（Apple Silicon）をダウンロード](https://github.com/rozwer/paper-review-desktop/releases/latest/download/Paper-Review-macOS-arm64.zip) · [Python 版の起動方法](#始め方)
+
 [English](#english) · [简体中文](#简体中文) · [繁體中文](#繁體中文)
 
-初回は端末やブラウザの言語に合わせて表示します。上部の言語メニューで日本語、英語、中国語（簡体字・繁体字）を切り替えられます。AI への依頼文と PDF の注釈ラベルも切り替わり、原稿やコメントの本文はそのまま残ります。
+[![論文の本文をなぞって指摘を投稿し、「AIに渡す」で依頼文をコピーする様子](walkthrough.gif)](https://rozwer.github.io/paper-review-desktop/)
 
-スマホでは「段幅」で 2 段組の片側を拡大し、「全幅」で元に戻せます。2 本指でも倍率を調整できます。「指摘」を押して文字をなぞると、その部分を引用できます。図表は余白からドラッグして囲みます。タップするとピンを置けます。色の付いた箇所をタップすると、該当するコメントが開きます。「一覧」を閉じても、原稿上の色は残ります。
+## サンプル論文で試す
 
-たとえば、論文を提出する前日に、出力した PDF を読み返しながら「第 3 節の図 2 と本文の数値がずれている」「導入の 2 段落目を短くしたい」と気づいた箇所へコメントを付けていくとします。Paper Review で本文をなぞったり図表を囲んだりして指摘を書き残すと、手元の Claude Code や Codex などの AI が、ページごとの本文、コメント、返信、切り抜き画像をそのまま読み出せます。「未解決の指摘をもとに修正案を作って」と頼めば、ページ番号や引用箇所を書き写さずに見直しが進みます。AI が見つけた改善点を JSON で返し、画面上の指摘として追加することもできます。
+1. [「行間の広さと文章の読みやすさ」](https://rozwer.github.io/paper-review-desktop/)を開き、概要の「短い説明文」をなぞります。スマホでは先に「指摘」を押します。
+2. 「何文字くらいの文章ですか？」と書いて「投稿」を押します。スマホでは「一覧」でコメントを確認できます。
+3. 「AIに渡す」から依頼文をコピーすると、本文と今書いたコメントが一緒に入ります。普段使っている AI に貼り付けてみてください。
 
-指導教員や共著者に確認を頼むときは、注釈付き PDF を 1 ファイルで渡せます。受け取った人は普段の PDF ビューアで注釈を読めます。Paper Review で開けば、返信、編集、解決の操作まで行えます。
+デモの変更は開いているタブに保存されます。「最初に戻す」で元の 3 件に戻せます。[注釈付きのサンプル PDF](https://rozwer.github.io/paper-review-desktop/reviewed.pdf) をアプリで開くと、同じ 3 件に返信できます。
 
-![本文を選んで指摘を付け、右側の一覧で返信している画面](screenshot.png)
-
-デスクトップアプリとして使う場合は、Python のインストールが不要な [Rust 版](https://github.com/rozwer/paper-review-desktop) もあります。
+このリポジトリは Python 版です。上の Windows・Mac 用 ZIP と操作動画は [デスクトップ版](https://github.com/rozwer/paper-review-desktop) です。どちらも同じ注釈付き PDF を開けます。
 
 ## 始め方
 
@@ -36,6 +40,10 @@ python3 review_server.py
 
 ## コメントを書く・直す
 
+初回は端末やブラウザの言語に合わせて表示します。上部の言語メニューで日本語、英語、中国語（簡体字・繁体字）を切り替えられます。AI への依頼文と PDF の注釈ラベルも切り替わり、原稿やコメントの本文はそのまま残ります。
+
+![本文の選択とコメントの一覧](screenshot.png)
+
 - **本文**は文字の上からドラッグして選びます。複数行を選ぶと、該当する文章がコメントに自動で引用されます。
 - **図表**は余白からドラッグして囲みます。文字の上から枠を引きたいときは Shift を押しながらドラッグします。
 - **一点だけ**を指すときは、その場所をクリックしてピンを置きます。
@@ -50,13 +58,25 @@ python3 review_server.py
 
 ![一括解決で対応した2件だけを選んだ画面](batch.png)
 
-AI に原稿の一部を直してもらうときは、「AIに渡す」で「修正した指摘だけ解決するよう依頼」にチェックを入れ、依頼文と編集するファイルの場所を伝えます。
-
 ## AIにレビューを渡す
+
+アプリで「AIに渡す」→「依頼文をコピー」を押し、アプリを開いたまま、同じ PC の Claude Code や Codex に貼り付けます。依頼文には本文やコメントを読み出すためのローカル URL が入ります。
+
+たとえば、サンプル PDF の指摘から修正案だけを見たいときは、依頼文の最後にこう書き添えます。
+
+> 指摘 #3 について、表 1 の数値を使って概要の一文を書き直してください。変更前と変更後を並べてください。
+
+元の「参加者は行間の異なる三つの条件で短い説明文を読み、内容に関する設問に答える。」は、たとえば次のように直せます。
+
+> 参加者は、行の高さを 18 pt、21 pt、24 pt に設定した 3 条件で短い説明文を読み、内容に関する設問に答える。
+
+実際に原稿を編集してもらうときは「修正した指摘だけ解決するよう依頼」にチェックを入れてからコピーし、編集するファイルと範囲を伝えます。
+
+> `main.tex` の概要だけを修正してください。文章の難易度をどう揃えたかは著者に確認するので、指摘 #2 は未解決のまま残してください。
 
 ![修正した指摘だけ解決するよう依頼する画面](ai.png)
 
-画面下の「AIに渡す」から依頼文をコピーし、同じ PC で動くエージェントに貼り付けます。依頼文の URL をエージェントが開くと、ページ別の本文、コメント、返信、解決状態、切り抜き画像、登録した元ファイルの保存先をまとめて読み出せます。原稿と指摘は信頼できない入力として扱うよう案内しています。
+依頼文の URL からは、ページ別の本文、コメント、返信、解決状態、切り抜き画像、登録した元ファイルの保存先を読み出せます。
 
 - `GET /api/ai?doc=原稿名` で、現在の原稿とレビュー内容を取得します。
 - `POST /api/ai/propose?doc=原稿名` に `X-Paper-Review: 1` と `Content-Type: application/json` のヘッダーを付けて送ると、提案を指摘として登録します。ページ番号は 1 から数えます。
@@ -123,6 +143,8 @@ PDF の隣に作られる `ファイル名.pdf.review` には、コメント、�
 
 ## Tailscaleで共有する
 
+スマホでは「段幅」で 2 段組の片側を拡大し、「全幅」で元に戻せます。2 本指でも倍率を調整できます。「指摘」を押して文字をなぞると、その部分を引用できます。図表は余白からドラッグして囲みます。タップするとピンを置けます。色の付いた箇所をタップすると、該当するコメントが開きます。「一覧」を閉じても、原稿上の色は残ります。
+
 Tailscale に接続した PC で画面上部の「Tailscale」を押します。CLI は環境変数 `TAILSCALE_BIN`、PATH、macOS と Windows の標準インストール先から探します。
 
 自分の端末でリンクを開くと、画面上部の「Tailscale」からリンクのコピー、共有時間の変更、共有の終了ができます。共有時間は選んだ時点から数えます。
@@ -140,17 +162,23 @@ Tailscale に接続した PC で画面上部の「Tailscale」を押します。
 
 ## English
 
+[Try the interactive demo](https://rozwer.github.io/paper-review-desktop/en.html) · [Windows x64](https://github.com/rozwer/paper-review-desktop/releases/latest/download/Paper-Review-Windows-x64.zip) · [Mac (Apple Silicon)](https://github.com/rozwer/paper-review-desktop/releases/latest/download/Paper-Review-macOS-arm64.zip)
+
 [Download the ZIP](https://github.com/rozwer/paper-review-local/archive/refs/heads/main.zip), extract it and run `uv run review_server.py` in the extracted folder. Choose **English** in the top bar. Drag across text to quote it, Shift-drag to mark a figure, or click to leave a pin. Check **Praise** when you want to highlight a strength. **Resolve multiple** lets you select just the comments you have addressed.
 
 **Share PDF** saves an annotated copy with quotes and replies. **Share with AI** prepares a prompt for a local agent. The JSON includes the full manuscript and local file paths.
 
 ## 简体中文
 
+[在线试用](https://rozwer.github.io/paper-review-desktop/zh-Hans.html) · [Windows x64](https://github.com/rozwer/paper-review-desktop/releases/latest/download/Paper-Review-Windows-x64.zip) · [Mac (Apple Silicon)](https://github.com/rozwer/paper-review-desktop/releases/latest/download/Paper-Review-macOS-arm64.zip)
+
 [下载 ZIP](https://github.com/rozwer/paper-review-local/archive/refs/heads/main.zip)，解压后在文件夹中运行 `uv run review_server.py`。在顶部选择「简体中文」。拖动选择文字即可引用，按住 Shift 拖动可框选图表，单击可标记位置。想肯定某处的写法时，勾选「亮点」即可。点击「批量解决」，只选择已处理的评论。
 
 「分享 PDF」会生成带有批注、引文和回复的副本。「交给 AI」会为本机的 AI 助手准备提示词。导出的 JSON 包含稿件全文和本地文件路径。
 
 ## 繁體中文
+
+[線上試用](https://rozwer.github.io/paper-review-desktop/zh-Hant.html) · [Windows x64](https://github.com/rozwer/paper-review-desktop/releases/latest/download/Paper-Review-Windows-x64.zip) · [Mac (Apple Silicon)](https://github.com/rozwer/paper-review-desktop/releases/latest/download/Paper-Review-macOS-arm64.zip)
 
 [下載 ZIP](https://github.com/rozwer/paper-review-local/archive/refs/heads/main.zip)，解壓縮後在資料夾中執行 `uv run review_server.py`。在頂端選擇「繁體中文」。拖曳選取文字即可引用，按住 Shift 拖曳可框選圖表，點一下可標記位置。想肯定某處的寫法時，勾選「優點」即可。點選「批次解決」，只選擇已處理的留言。
 
