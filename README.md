@@ -1,5 +1,9 @@
 # Paper Review
 
+[English](#english) · [简体中文](#简体中文) · [繁體中文](#繁體中文)
+
+初回は端末やブラウザの言語に合わせて表示します。上部の言語メニューで日本語、英語、中国語（簡体字・繁体字）を切り替えられます。AI への依頼文と PDF の注釈ラベルも切り替わり、原稿やコメントの本文はそのまま残ります。
+
 たとえば、論文を提出する前日に、出力した PDF を読み返しながら「第 3 節の図 2 と本文の数値がずれている」「導入の 2 段落目を短くしたい」と気づいた箇所へコメントを付けていくとします。Paper Review で本文をなぞったり図表を囲んだりして指摘を書き残すと、手元の Claude Code や Codex などの AI が、ページごとの本文、コメント、返信、切り抜き画像をそのまま読み出せます。「未解決の指摘をもとに修正案を作って」と頼めば、ページ番号や引用箇所を書き写さずに見直しが進みます。AI が見つけた改善点を JSON で返し、画面上の指摘として追加することもできます。
 
 指導教員や共著者に確認を頼むときは、注釈付き PDF を 1 ファイルで渡せます。受け取った人は普段の PDF ビューアで注釈を読めます。Paper Review で開けば、返信、編集、解決の操作まで行えます。
@@ -26,7 +30,7 @@ python3 -m pip install "pymupdf>=1.26,<2" "qrcode>=8,<9"
 python3 review_server.py
 ```
 
-旧版から更新する場合は、起動中のサーバーを止めて、同じフォルダに最新版の `review_server.py`、`review_inputs.py`、`review_tailscale.py`、`LICENSE`、`README.md` を置き、再起動します。これまでの PDF と `.review` フォルダはそのまま使えます。
+旧版から更新する場合は、起動中のサーバーを止めて、同じフォルダに最新版の `review_server.py`、`review_inputs.py`、`review_tailscale.py`、`review_i18n.py`、`messages.json`、`LICENSE`、`README.md` を置き、再起動します。これまでの PDF と `.review` フォルダはそのまま使えます。
 
 ## コメントを書く・直す
 
@@ -128,3 +132,22 @@ Tailscale に接続した PC で画面下の「Tailscale」を押します。CLI
 ## ライセンス
 
 [GNU AGPL v3.0 only](LICENSE) で公開しています。PDF の処理には [PyMuPDF](https://pymupdf.readthedocs.io/) を使います。レビュー画面右下の「ソース」から実行中のアプリのソースコードを取得できます。
+
+
+## English
+
+[Download the ZIP](https://github.com/rozwer/paper-review-local/archive/refs/heads/main.zip), extract it and run `uv run review_server.py` in the extracted folder. Choose **English** in the top bar. Drag across text to quote it, Shift-drag to mark a figure, or click to leave a pin. Check **Praise** when you want to highlight a strength. **Resolve multiple** lets you select just the comments you have addressed.
+
+**Share PDF** saves an annotated copy with quotes and replies. **Share with AI** prepares a prompt for a local agent. The JSON includes the full manuscript and local file paths. Nothing is sent automatically.
+
+## 简体中文
+
+[下载 ZIP](https://github.com/rozwer/paper-review-local/archive/refs/heads/main.zip)，解压后在文件夹中运行 `uv run review_server.py`。在顶部选择「简体中文」。拖动选择文字即可引用，按住 Shift 拖动可框选图表，单击可标记位置。想肯定某处的写法时，勾选「亮点」即可。点击「批量解决」，只选择已处理的评论。
+
+「分享 PDF」会生成带有批注、引文和回复的副本。「交给 AI」会为本机的 AI 助手准备提示词。导出的 JSON 包含稿件全文和本地文件路径，应用不会自动发送这些内容。
+
+## 繁體中文
+
+[下載 ZIP](https://github.com/rozwer/paper-review-local/archive/refs/heads/main.zip)，解壓縮後在資料夾中執行 `uv run review_server.py`。在頂端選擇「繁體中文」。拖曳選取文字即可引用，按住 Shift 拖曳可框選圖表，點一下可標記位置。想肯定某處的寫法時，勾選「優點」即可。點選「批次解決」，只選擇已處理的留言。
+
+「分享 PDF」會產生含有註解、引文與回覆的副本。「交給 AI」會為本機的 AI 助理準備提示詞。匯出的 JSON 包含稿件全文與本機檔案路徑，應用程式不會自動傳送這些內容。
