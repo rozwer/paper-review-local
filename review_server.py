@@ -2128,11 +2128,11 @@ function loadTextIndex() {
   });
 }
 
-function characterAt(page, x, y, nearOnly) {
+function characterAt(page, x, y, nearOnly, yTolerance = 0) {
   let best = null, distance = Infinity;
   for (const line of pageLines.get(page) || []) {
     const [l,t,r,b] = line.b;
-    if (nearOnly && (x < l-.004 || x > r+.004 || y < t || y > b)) continue;
+    if (nearOnly && (x < l-.004 || x > r+.004 || y < t-yTolerance || y > b+yTolerance)) continue;
     const dy = Math.max(t-y, y-b, 0);
     const dx = Math.max(l-x, x-r, 0);
     const score = dy*5 + dx + Math.abs(y-(t+b)/2)*.15;
@@ -2218,7 +2218,7 @@ function renderPages() {
 function attachDrawHandlers(wrap, pageNum) {
   let pointer = null;
   let sx = 0, sy = 0;
-  let forceBox = false;
+  let forceBox = false, yTolerance = 0;
   const layer = wrap.querySelector(".overlay-layer");
   function position(e) {
     const bounds = wrap.getBoundingClientRect();
@@ -2226,7 +2226,7 @@ function attachDrawHandlers(wrap, pageNum) {
             Math.max(0, Math.min(1, (e.clientY-bounds.top)/bounds.height))];
   }
   function selectionAt(x, y) {
-    const first = forceBox ? null : characterAt(pageNum, sx, sy, true);
+    const first = forceBox ? null : characterAt(pageNum, sx, sy, true, yTolerance);
     if (first === null) return null;
     return textSelection(pageNum, first, characterAt(pageNum, x, y, false));
   }
@@ -2249,7 +2249,9 @@ function attachDrawHandlers(wrap, pageNum) {
     if (e.target.closest(".composer-pop, .ann-pin, .ann-rect, .ann-rect-badge")) return;
     if (e.pointerType !== "touch") closeComposer();
     [sx,sy] = position(e);
-    forceBox = e.shiftKey || e.pointerType === "touch";
+    forceBox = e.shiftKey;
+    // Allow a fingertip to land just above or below a line, even at full-page scale.
+    yTolerance = e.pointerType === "touch" ? 3 / wrap.clientHeight : 0;
     pointer = e.pointerId;
     cancelDrawing = cancelDraw;
     wrap.setPointerCapture(e.pointerId);
@@ -2277,8 +2279,8 @@ function attachDrawHandlers(wrap, pageNum) {
     wrap.releasePointerCapture(e.pointerId);
     const [cx,cy] = position(e);
     const w = Math.abs(cx-sx), h = Math.abs(cy-sy);
-    const isPin = e.pointerType === "touch" ? w < .012 && h < .012
-      : w*wrap.clientWidth < 4 && h*wrap.clientHeight < 4;
+    const tapSlop = e.pointerType === "touch" ? 6 : 4;
+    const isPin = w * wrap.clientWidth < tapSlop && h * wrap.clientHeight < tapSlop;
     if (!isPin && !forceBox) await textReady;
     if (!wrap.isConnected) return;
     let draft = isPin ? null : selectionAt(cx,cy);

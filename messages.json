@@ -193,7 +193,7 @@
     "cancelMark": "取消",
     "columnFit": "段幅",
     "fullFit": "全幅",
-    "markHint": "タップでピン、ドラッグで範囲を指定",
+    "markHint": "文字をなぞって引用、余白から囲んで範囲指定、タップでピン",
     "pageNumber": "ページ番号"
   },
   "en": {
@@ -390,7 +390,7 @@
     "cancelMark": "Cancel",
     "columnFit": "Column",
     "fullFit": "Fit",
-    "markHint": "Choose Mark, then tap to pin or drag to select an area.",
+    "markHint": "Drag across text to quote it, drag from blank space to draw a box, or tap to pin.",
     "pageNumber": "Page number"
   },
   "zh-Hans": {
@@ -587,7 +587,7 @@
     "cancelMark": "取消",
     "columnFit": "栏宽",
     "fullFit": "全宽",
-    "markHint": "选择「批注」，轻点标记位置或拖动框选范围。",
+    "markHint": "划选文字即可引用，从空白处拖动可框选，轻点可标记位置。",
     "pageNumber": "页码"
   },
   "zh-Hant": {
@@ -784,7 +784,7 @@
     "cancelMark": "取消",
     "columnFit": "欄寬",
     "fullFit": "全寬",
-    "markHint": "選擇「註解」，點一下標記位置或拖曳框選範圍。",
+    "markHint": "滑選文字即可引用，從空白處拖曳可框選，點一下可標記位置。",
     "pageNumber": "頁碼"
   }
 }
