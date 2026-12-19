@@ -48,7 +48,7 @@ python3 review_server.py
 
 ![一括解決で対応した2件だけを選んだ画面](batch.png)
 
-AI に原稿の一部を直してもらうときは、「AIに渡す」で「修正した指摘だけ解決するよう依頼」にチェックを入れ、依頼文と編集するファイルの場所を伝えます。通常の依頼文では原稿の変更を求めません。
+AI に原稿の一部を直してもらうときは、「AIに渡す」で「修正した指摘だけ解決するよう依頼」にチェックを入れ、依頼文と編集するファイルの場所を伝えます。
 
 ## AIにレビューを渡す
 
@@ -71,7 +71,7 @@ AI に原稿の一部を直してもらうときは、「AIに渡す」で「修
 {"version":123,"ids":["1a2b3c4d5e","6f7a8b9c0d"]}
 ```
 
-別環境の AI に渡すときは「JSONを保存」で書き出して渡し、戻ってきた提案を「AIの提案を取り込む」に貼り付けます。書き出す JSON には原稿全文とローカルのファイルパスが含まれます。アプリが外部の AI サービスへ自動で送信したり、元の原稿ファイルを自動で書き換えたりすることはありません。
+別環境の AI に渡すときは「JSONを保存」で書き出して渡し、戻ってきた提案を「AIの提案を取り込む」に貼り付けます。書き出す JSON には原稿全文とローカルのファイルパスが含まれます。
 
 ## 原稿を開く
 
@@ -81,19 +81,19 @@ AI に原稿の一部を直してもらうときは、「AIに渡す」で「修
 | TeX | PC の LuaLaTeX で PDF に変換します。画面から取り込めるのは単独でコンパイルできる原稿です。 |
 | PPTX | PC の LibreOffice で PDF に変換します。フォントや配置が PowerPoint の表示と異なることがあります。 |
 
-元ファイルはこの PC にコピーして保存します。左上の「元ファイル」から後から登録することもできます。登録後は「TEX 原稿」または「PPTX 原稿」から元ファイルを取り出したり、別のファイルに差し替えたりできます。登録しただけでは表示中の PDF は変わりません。
+元ファイルはこの PC にコピーして保存します。左上の「元ファイル」から後から登録することもできます。登録後は「TEX 原稿」または「PPTX 原稿」から元ファイルを取り出したり、別のファイルに差し替えたりできます。
 
 TeX のコンパイルは信頼できる原稿に限ってください。変換ソフトが入っていない環境や、著者が整えたレイアウトをそのまま保ちたい場合は、手元で作成した PDF と元ファイルを一緒に選べば変換ソフトなしで開けます。
 
 ## レビューを渡す
 
 1. 右上の「共有用PDF」を押し、「すべてのコメント」か「未解決のみ」を選びます。
-2. 「PDFを保存」を押し、ダウンロードした PDF を相手に渡します。手元の元 PDF は変わりません。
+2. 「PDFを保存」を押し、ダウンロードした PDF を相手に渡します。
 3. 受け取った人が返信する場合は、最新版の Paper Review の「開く」でその PDF を選びます。返信後に「共有用PDF」で保存し、送り返します。
 
-共有用 PDF には、保存した時点の指摘、引用、返信、解決状態が入ります。改稿で位置を特定できなかった指摘には、位置不明と記載します。登録した元ファイル、過去の切り抜き画像、本文の索引は同梱しません。元の PDF に含まれていた注釈や添付ファイルはそのまま残ります。
+共有用 PDF には、保存した時点の指摘、引用、返信、解決状態が入ります。改稿で位置を特定できなかった指摘には、位置不明と記載します。元の PDF に含まれていた注釈や添付ファイルはそのまま残ります。
 
-各自の変更は自動で同期されません。別の PDF アプリで再保存すると、Paper Review 用の情報が失われることがあります。文章だけを渡したいときは、右上の「未解決をコピー」が使えます。
+別の PDF アプリで再保存すると、Paper Review 用の情報が失われることがあります。文章だけを渡したいときは、右上の「未解決をコピー」が使えます。
 
 ## 執筆中の原稿を元の場所から開く
 
@@ -127,7 +127,7 @@ Tailscale に接続した PC で画面下の「Tailscale」を押します。CLI
 - **友達と共同レビュー**では、この PC に接続できる相手の Tailscale ログイン名を指定し、表示されたリンクを渡します。相手は対象原稿と解決済みを含むコメントを読めて、新しいコメントや返信を追加できます。編集、削除、解決の操作は持ち主だけが行えます。端末の共有やアクセス権の設定は、あらかじめ Tailscale 側で済ませておく必要があります。
 - **TaildropでPDFを送る**では、自分の端末を選んで注釈付き PDF を送ります。送信先の端末と内容を確認してから実行してください。
 
-共有には [Serve](https://tailscale.com/docs/features/tailscale-serve) の HTTPS とログイン情報を使います。共有時間は 30 分、1 時間、3 時間から選べます。共有中は PC とアプリを起動したままにしてください。「共有を終了」を押すと、実行中の共有だけを停止できます。元ファイル、過去の切り抜き画像、ほかの原稿、AI 用のローカル API は共有しません。[Taildrop](https://tailscale.com/docs/features/taildrop) は同じユーザーの端末間専用です。
+共有には [Serve](https://tailscale.com/docs/features/tailscale-serve) の HTTPS とログイン情報を使います。共有時間は 30 分、1 時間、3 時間から選べます。共有中は PC とアプリを起動したままにしてください。「共有を終了」を押すと、実行中の共有だけを停止できます。[Taildrop](https://tailscale.com/docs/features/taildrop) は同じユーザーの端末間専用です。
 
 ## ライセンス
 
@@ -138,16 +138,16 @@ Tailscale に接続した PC で画面下の「Tailscale」を押します。CLI
 
 [Download the ZIP](https://github.com/rozwer/paper-review-local/archive/refs/heads/main.zip), extract it and run `uv run review_server.py` in the extracted folder. Choose **English** in the top bar. Drag across text to quote it, Shift-drag to mark a figure, or click to leave a pin. Check **Praise** when you want to highlight a strength. **Resolve multiple** lets you select just the comments you have addressed.
 
-**Share PDF** saves an annotated copy with quotes and replies. **Share with AI** prepares a prompt for a local agent. The JSON includes the full manuscript and local file paths. Nothing is sent automatically.
+**Share PDF** saves an annotated copy with quotes and replies. **Share with AI** prepares a prompt for a local agent. The JSON includes the full manuscript and local file paths.
 
 ## 简体中文
 
 [下载 ZIP](https://github.com/rozwer/paper-review-local/archive/refs/heads/main.zip)，解压后在文件夹中运行 `uv run review_server.py`。在顶部选择「简体中文」。拖动选择文字即可引用，按住 Shift 拖动可框选图表，单击可标记位置。想肯定某处的写法时，勾选「亮点」即可。点击「批量解决」，只选择已处理的评论。
 
-「分享 PDF」会生成带有批注、引文和回复的副本。「交给 AI」会为本机的 AI 助手准备提示词。导出的 JSON 包含稿件全文和本地文件路径，应用不会自动发送这些内容。
+「分享 PDF」会生成带有批注、引文和回复的副本。「交给 AI」会为本机的 AI 助手准备提示词。导出的 JSON 包含稿件全文和本地文件路径。
 
 ## 繁體中文
 
 [下載 ZIP](https://github.com/rozwer/paper-review-local/archive/refs/heads/main.zip)，解壓縮後在資料夾中執行 `uv run review_server.py`。在頂端選擇「繁體中文」。拖曳選取文字即可引用，按住 Shift 拖曳可框選圖表，點一下可標記位置。想肯定某處的寫法時，勾選「優點」即可。點選「批次解決」，只選擇已處理的留言。
 
-「分享 PDF」會產生含有註解、引文與回覆的副本。「交給 AI」會為本機的 AI 助理準備提示詞。匯出的 JSON 包含稿件全文與本機檔案路徑，應用程式不會自動傳送這些內容。
+「分享 PDF」會產生含有註解、引文與回覆的副本。「交給 AI」會為本機的 AI 助理準備提示詞。匯出的 JSON 包含稿件全文與本機檔案路徑。
