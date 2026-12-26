@@ -120,19 +120,21 @@ def _extract_pdf_lines(pdf_path: Path) -> list[dict]:
                         by1 = max(r[3] for r in cboxes)
                         raw_lines.append({"p": pno, "t": "".join(chars), "spaces": spaces, "b": [bx0, by0, bx1, by1], "c": cboxes})
 
-            right_ys = [(r["b"][1], r["b"][3]) for r in raw_lines if r["b"][0] >= 0.48]
-
-            def has_overlap(y0, y1, ys):
-                return any(not (y1 < a or y0 > b) for a, b in ys)
-
             for r in raw_lines:
                 bx0, by0, bx1, by1 = r["b"]
-                if bx0 < 0.45 and bx1 > 0.55:
+                cx = 0.5 * (bx0 + bx1)
+                if by1 <= 0.048 or by0 >= 0.965:
                     r["kind"] = "full"
-                elif bx1 <= 0.53:
-                    r["kind"] = "left" if (has_overlap(by0, by1, right_ys) or by0 > 0.28) else "full"
-                elif bx0 >= 0.47:
+                elif bx0 < 0.47 and bx1 > 0.53:
+                    r["kind"] = "full"
+                elif bx0 >= 0.495:
                     r["kind"] = "right"
+                elif bx1 <= 0.505:
+                    r["kind"] = "left"
+                elif cx >= 0.50 and bx0 >= 0.47:
+                    r["kind"] = "right"
+                elif cx < 0.50 and bx1 <= 0.53:
+                    r["kind"] = "left"
                 else:
                     r["kind"] = "full"
 
@@ -142,10 +144,16 @@ def _extract_pdf_lines(pdf_path: Path) -> list[dict]:
             def flush_band():
                 if not band:
                     return
-                left = sorted([r for r in band if r["kind"] == "left"], key=lambda r: (round(r["b"][1], 3), r["b"][0]))
-                right = sorted([r for r in band if r["kind"] == "right"], key=lambda r: (round(r["b"][1], 3), r["b"][0]))
-                ordered.extend(left)
-                ordered.extend(right)
+                left = [r for r in band if r["kind"] == "left"]
+                right = [r for r in band if r["kind"] == "right"]
+                if left and right and any(r["b"][0] < 0.75 for r in right):
+                    left.sort(key=lambda r: (round(r["b"][1], 3), r["b"][0]))
+                    right.sort(key=lambda r: (round(r["b"][1], 3), r["b"][0]))
+                    ordered.extend(left)
+                    ordered.extend(right)
+                else:
+                    band.sort(key=lambda r: (round(r["b"][1], 3), r["b"][0]))
+                    ordered.extend(band)
                 band.clear()
 
             for r in raw_lines:
@@ -184,8 +192,8 @@ def _load_build_index(doc_key: str, mtime=None):
         try:
             with gzip.open(snap_file, "rt", encoding="utf-8") as f:
                 data = json.load(f)
-            if target_ms == cur_ms and data["lines"] and "spaces" not in data["lines"][0]:
-                raise ValueError("Regenerate legacy character index with word spacing")
+            if target_ms == cur_ms and (data.get("ver", 1) < 2 or (data["lines"] and "spaces" not in data["lines"][0])):
+                raise ValueError("Regenerate legacy character index with updated 2-column ordering")
             build = _hydrate_build(doc_key, target_ms, data["lines"])
             _BUILD_CACHE[ck] = build
             return build
@@ -199,7 +207,7 @@ def _load_build_index(doc_key: str, mtime=None):
     try:
         snap_file.parent.mkdir(parents=True, exist_ok=True)
         with gzip.open(snap_file, "wt", encoding="utf-8") as f:
-            json.dump({"mtime_ms": target_ms, "lines": lines}, f, ensure_ascii=False, separators=(",", ":"))
+            json.dump({"ver": 2, "mtime_ms": target_ms, "lines": lines}, f, ensure_ascii=False, separators=(",", ":"))
     except Exception:
         pass
     build = _hydrate_build(doc_key, target_ms, lines)
@@ -2517,6 +2525,7 @@ function chooseResolved(items) {
     const text=document.createElement("span"), meta=document.createElement("small");
     box.type="checkbox";
     box.value=c.id;
+    box.checked=true;
     meta.textContent="#"+c.number+"　p."+(c.disp_page||c.page)+(c.ai?" · "+ui.aiBadge:"");
     text.append(meta,c.text);
     label.append(box,text);
